@@ -25,8 +25,9 @@ type CommandService = task.Controller
 // RuntimeStatus is the identity and liveness view of the process that owns a
 // control endpoint.
 // ProtocolVersion is the control-socket compatibility version. Clients must
-// refuse to talk to a Core that speaks a different version.
-const ProtocolVersion = 1
+// refuse to talk to a Core that speaks a different version. Version 2 replaces
+// the create/write/flush write trio with the resumable upload session.
+const ProtocolVersion = 2
 
 type RuntimeStatus struct {
 	PID             int       `json:"pid"`
@@ -40,6 +41,47 @@ type RuntimeStatus struct {
 	Busy            bool      `json:"busy"`
 }
 
+// routes registers the command endpoint surface. It is a method so tests can
+// exercise the exact registration order, which matters where a literal path
+// shares a prefix with the by-ID pattern.
+func (s *CommandServer) routes() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/control/status", s.handleRuntimeStatus)
+	mux.HandleFunc("/v1/control/shutdown", s.handleRuntimeShutdown)
+	mux.HandleFunc("/v1/control/capabilities", s.handleCapabilities)
+	mux.HandleFunc("/v1/control/health", s.handleHealth)
+	mux.HandleFunc("/v1/control/events", s.handleLongOperationEvents)
+	mux.HandleFunc("/v1/control/sync", s.handleSyncOperation)
+	mux.HandleFunc("/v1/control/operations", s.handleLongOperationHandles)
+	mux.HandleFunc("/v1/control/operations/", s.handleLongOperationItem)
+	mux.HandleFunc("/v1/control/tasks", s.handleTasks)
+	mux.HandleFunc("/v1/control/tasks/", s.handleTaskByID)
+	mux.HandleFunc("/v1/control/mounts", s.handleMounts)
+	mux.HandleFunc("/v1/control/mounts/", s.handleMountByID)
+	mux.HandleFunc("/v1/fs/upload", s.handleFSUpload)
+	mux.HandleFunc("/v1/fs/upload/commit", s.handleFSUploadCommit)
+	mux.HandleFunc("/v1/fs/upload/status", s.handleFSUploadStatus)
+	mux.HandleFunc("/v1/fs/", s.handleFS)
+	mux.HandleFunc("/v1/operations", s.handleOperationsList)
+	mux.HandleFunc("/v1/operations/reconcile", s.handleOperationsReconcile)
+	mux.HandleFunc("/v1/operations/", s.handleOperationGet)
+	mux.HandleFunc("/v1/control/tasks/cancel", s.handleCancelTask)
+	mux.HandleFunc("/v1/control/tasks/retry", s.handleRetryTask)
+	mux.HandleFunc("/v1/control/offline/tasks", s.handleOfflineTasks)
+	mux.HandleFunc("/v1/control/offline/tasks/", s.handleOfflineTask)
+	mux.HandleFunc("/v1/control/offline/finished", s.handleOfflineFinishedDismiss)
+	mux.HandleFunc("/v1/control/offline/inspect", s.handleOfflineInspect)
+	mux.HandleFunc("/v1/control/offline/wait", s.handleOfflineWait)
+	mux.HandleFunc("/v1/control/share/links", s.handleShareLinks)
+	mux.HandleFunc("/v1/control/share/links/", s.handleShareLink)
+	mux.HandleFunc("/v1/control/share/resolve", s.handleShareResolve)
+	mux.HandleFunc("/v1/control/share/inspect", s.handleShareInspect)
+	mux.HandleFunc("/v1/control/share/tasks", s.handleShareTasks)
+	mux.HandleFunc("/v1/control/share/tasks/", s.handleShareTask)
+	mux.HandleFunc("/v1/control/share/wait", s.handleShareWait)
+	return mux
+}
+
 // RuntimeService exposes process lifecycle over the command endpoint. It is
 // deliberately separate from CommandService so task-only controllers never
 // receive lifecycle authority.
@@ -51,25 +93,30 @@ type RuntimeService interface {
 }
 
 type CommandServer struct {
-	network     string
-	address     string
-	service     CommandService
-	runtime     RuntimeService
-	mounts      MountService
-	fs          FSService
-	operations  *operationMemo
-	offline     OfflineService
-	share       shareapi.Service
-	journal     TaskJournal
-	mountHealth MountHealthSource
-	catalog     MountCatalog
-	server      *http.Server
-	listener    net.Listener
-	stop        context.CancelFunc
-	cancelBase  context.CancelFunc
-	closeOnce   sync.Once
-	closeDone   chan struct{}
-	closeErr    error
+	network       string
+	address       string
+	service       CommandService
+	runtime       RuntimeService
+	mounts        MountService
+	fs            FSService
+	operations    *operationMemo
+	opStore       *OperationStore
+	handleStore   *OperationHandleStore
+	handleService OperationHandleService
+	opInflightMu  sync.Mutex
+	opInflight    map[string]struct{}
+	offline       OfflineService
+	share         shareapi.Service
+	journal       TaskJournal
+	mountHealth   MountHealthSource
+	catalog       MountCatalog
+	server        *http.Server
+	listener      net.Listener
+	stop          context.CancelFunc
+	cancelBase    context.CancelFunc
+	closeOnce     sync.Once
+	closeDone     chan struct{}
+	closeErr      error
 }
 
 func NewCommandServer(endpoint string, service CommandService) (*CommandServer, error) {
@@ -109,30 +156,7 @@ func (s *CommandServer) Start(ctx context.Context) error {
 		}
 	}
 	s.listener = listener
-	mux := http.NewServeMux()
-	mux.HandleFunc("/v1/control/status", s.handleRuntimeStatus)
-	mux.HandleFunc("/v1/control/shutdown", s.handleRuntimeShutdown)
-	mux.HandleFunc("/v1/control/capabilities", s.handleCapabilities)
-	mux.HandleFunc("/v1/control/health", s.handleHealth)
-	mux.HandleFunc("/v1/control/tasks", s.handleTasks)
-	mux.HandleFunc("/v1/control/tasks/", s.handleTaskByID)
-	mux.HandleFunc("/v1/control/mounts", s.handleMounts)
-	mux.HandleFunc("/v1/control/mounts/", s.handleMountByID)
-	mux.HandleFunc("/v1/fs/", s.handleFS)
-	mux.HandleFunc("/v1/control/tasks/cancel", s.handleCancelTask)
-	mux.HandleFunc("/v1/control/tasks/retry", s.handleRetryTask)
-	mux.HandleFunc("/v1/control/offline/tasks", s.handleOfflineTasks)
-	mux.HandleFunc("/v1/control/offline/tasks/", s.handleOfflineTask)
-	mux.HandleFunc("/v1/control/offline/finished", s.handleOfflineFinishedDismiss)
-	mux.HandleFunc("/v1/control/offline/inspect", s.handleOfflineInspect)
-	mux.HandleFunc("/v1/control/offline/wait", s.handleOfflineWait)
-	mux.HandleFunc("/v1/control/share/links", s.handleShareLinks)
-	mux.HandleFunc("/v1/control/share/links/", s.handleShareLink)
-	mux.HandleFunc("/v1/control/share/resolve", s.handleShareResolve)
-	mux.HandleFunc("/v1/control/share/inspect", s.handleShareInspect)
-	mux.HandleFunc("/v1/control/share/tasks", s.handleShareTasks)
-	mux.HandleFunc("/v1/control/share/tasks/", s.handleShareTask)
-	mux.HandleFunc("/v1/control/share/wait", s.handleShareWait)
+	mux := s.routes()
 	// BaseContext is cancelled by Close so the offline wait long-poll handler
 	// stops even while http.Server.Shutdown is draining.
 	baseCtx, cancelBase := context.WithCancel(context.Background())

@@ -3,6 +3,8 @@ package core
 import (
 	"context"
 	"fmt"
+	"path/filepath"
+	"time"
 
 	"github.com/yinzhenyu/qrypt/pkg/control"
 	"github.com/yinzhenyu/qrypt/pkg/vfs"
@@ -83,6 +85,22 @@ func (c *Core) StartControlServer(ctx context.Context, listen string) error {
 	server.SetRuntimeService(coreRuntimeService{core: c})
 	server.SetMountService(coreMountService{core: c})
 	server.SetFSService(coreFSService{core: c})
+	store, err := c.operationStore()
+	if err != nil {
+		return err
+	}
+	server.SetOperationStore(store)
+	handleStore, err := c.operationHandleStore()
+	if err != nil {
+		_ = server.Close(context.Background())
+		return err
+	}
+	var handleService *coreOperationHandleService
+	if handleStore != nil {
+		server.SetOperationHandleStore(handleStore)
+		handleService = &coreOperationHandleService{core: c, ctx: ctx}
+		server.SetOperationHandleService(handleService)
+	}
 	server.SetTaskJournal(c)
 	server.SetMountCatalog(coreMountCatalog{core: c})
 	if source, ok := c.fs.(control.MountHealthSource); ok {
@@ -91,8 +109,42 @@ func (c *Core) StartControlServer(ctx context.Context, listen string) error {
 	if err := server.Start(ctx); err != nil {
 		return err
 	}
+	// Classify operations left unfinished by a previous process before the
+	// endpoint starts serving retries. The bound keeps a slow mount from
+	// delaying Core startup; records that cannot be checked stay pending and
+	// visible instead of being guessed.
+	recoveryCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := server.RecoverOperations(recoveryCtx); err != nil && recoveryCtx.Err() == nil {
+		_ = server.Close(context.Background())
+		return fmt.Errorf("core: recover operations: %w", err)
+	}
+	if handleService != nil && handleStore != nil {
+		if err := handleService.RecoverOperations(recoveryCtx, handleStore); err != nil && recoveryCtx.Err() == nil {
+			_ = server.Close(context.Background())
+			return fmt.Errorf("core: recover operation handles: %w", err)
+		}
+	}
 	c.controlServer = server
 	return nil
+}
+
+// operationStore lazily opens the durable operation record store under the
+// state directory. A corrupt record directory fails the control server start
+// so durability cannot be silently bypassed.
+func (c *Core) operationStore() (*control.OperationStore, error) {
+	if c.opStore != nil {
+		return c.opStore, nil
+	}
+	if c.runtimeLayout.StateDir == "" {
+		return nil, nil
+	}
+	store, err := control.OpenOperationStore(filepath.Join(c.runtimeLayout.StateDir, "operations"))
+	if err != nil {
+		return nil, err
+	}
+	c.opStore = store
+	return store, nil
 }
 
 func (c *Core) StopControlServer(ctx context.Context) error {

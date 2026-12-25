@@ -19,21 +19,32 @@ import (
 // lockstep. When the executor starts probing another optional interface, add
 // it to both the compile-time guards and TestSyncWriteCapabilitiesMatch.
 var (
-	_ vfs.ModTimeWriter = (*vfs.VFS)(nil)
-	_ vfs.ModTimeWriter = (*vfs.Namespace)(nil)
-	_ vfs.ModTimeWriter = (*fsclient.FS)(nil)
+	_ vfs.ModTimeWriter  = (*vfs.VFS)(nil)
+	_ vfs.ModTimeWriter  = (*vfs.Namespace)(nil)
+	_ vfs.ModTimeWriter  = (*fsclient.FS)(nil)
+	_ vfs.UploadWriter   = (*vfs.VFS)(nil)
+	_ vfs.UploadWriter   = (*vfs.Namespace)(nil)
+	_ vfs.UploadWriter   = (*fsclient.FS)(nil)
+	_ vfs.StreamReader   = (*vfs.VFS)(nil)
+	_ vfs.StreamReader   = (*vfs.Namespace)(nil)
+	_ vfs.StreamReader   = (*fsclient.FS)(nil)
+	_ vfs.StreamReaderAt = (*vfs.VFS)(nil)
+	_ vfs.StreamReaderAt = (*vfs.Namespace)(nil)
 )
 
 // TestSyncWriteCapabilitiesMatch checks the same property through a table so
 // a missing capability reports which filesystem lost it, instead of failing
 // at some unrelated sync. Keep the probed list aligned with the optional
-// assertions inside the executor (currently syncer.SetModTime).
+// assertions inside the executor (currently syncer.SetModTime). UploadWriter
+// is included because fs put and sync share one upload path; a client that
+// silently drops it would fall back to the retired create/write/flush triple.
 func TestSyncWriteCapabilitiesMatch(t *testing.T) {
 	probed := []struct {
 		name  string
 		iface reflect.Type
 	}{
 		{"vfs.ModTimeWriter", reflect.TypeOf((*vfs.ModTimeWriter)(nil)).Elem()},
+		{"vfs.UploadWriter", reflect.TypeOf((*vfs.UploadWriter)(nil)).Elem()},
 	}
 	implementations := []struct {
 		name string

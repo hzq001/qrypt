@@ -128,7 +128,7 @@ func (d *Driver) PutSource(ctx context.Context, req drive.UploadRequest) (drive.
 		if sessionKey != "" && d.sessions != nil {
 			d.sessions.Delete(sessionKey)
 		}
-		return drive.Entry{ID: finalFid, ParentID: parentID, Name: name, Size: size, ModTime: mtime, CreatedAt: mtime, UpdatedAt: mtime}, nil
+		return d.uploadedEntry(ctx, parentID, name, finalFid, size, mtime), nil
 	}
 
 	partSize := preResp.Metadata.PartSize
@@ -161,7 +161,7 @@ func (d *Driver) PutSource(ctx context.Context, req drive.UploadRequest) (drive.
 			if sessionKey != "" && d.sessions != nil {
 				d.sessions.Delete(sessionKey)
 			}
-			return drive.Entry{ID: finalFid, ParentID: parentID, Name: name, Size: size, ModTime: mtime, CreatedAt: mtime, UpdatedAt: mtime}, nil
+			return d.uploadedEntry(ctx, parentID, name, finalFid, size, mtime), nil
 		}
 	}
 	if sessionKey != "" && d.sessions != nil && !resumedSession {
@@ -310,7 +310,50 @@ func (d *Driver) PutSource(ctx context.Context, req drive.UploadRequest) (drive.
 	if sessionKey != "" && d.sessions != nil {
 		d.sessions.Delete(sessionKey)
 	}
-	return drive.Entry{ID: finalFid, ParentID: parentID, Name: name, Size: totalRead, ModTime: mtime, CreatedAt: mtime, UpdatedAt: mtime}, nil
+	return d.uploadedEntry(ctx, parentID, name, finalFid, totalRead, mtime), nil
+}
+
+// uploadedEntry builds the entry returned after a provider commit. The provider
+// may have stored the object under a different name than requested (Quark
+// appends a conflict suffix such as " (1)" when the target name appears after
+// pre-flight listing), so the driver must report the name the backend actually
+// uses; the view/crypt layers rely on it to keep their name mapping truthful.
+func (d *Driver) uploadedEntry(ctx context.Context, parentID, requestedName, fid string, size int64, mtime time.Time) drive.Entry {
+	storedName := d.resolveStoredName(ctx, parentID, fid, requestedName)
+	if storedName != requestedName {
+		logging.L.InfofEvery("quark.upload_renamed", time.Second, "[QUARK] provider stored the upload under a renamed object parent=%q requested=%q stored=%q fid=%q", parentID, requestedName, storedName, fid)
+	}
+	return drive.Entry{ID: fid, ParentID: parentID, Name: storedName, Size: size, ModTime: mtime, CreatedAt: mtime, UpdatedAt: mtime}
+}
+
+// resolveStoredName looks an object up by id and returns its stored name.
+// Providers do not echo the stored name on upload/rename responses, so the
+// driver re-lists the parent; eventual consistency or provider lag can delay
+// visibility, hence the bounded retries. fallback is used when the name cannot
+// be resolved, preserving the pre-existing behavior (assume the requested name).
+func (d *Driver) resolveStoredName(ctx context.Context, parentID, fid, fallback string) string {
+	if fid == "" {
+		return fallback
+	}
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return fallback
+			case <-time.After(time.Duration(attempt) * 100 * time.Millisecond):
+			}
+		}
+		entries, err := d.List(ctx, parentID)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			if entry.ID == fid {
+				return entry.Name
+			}
+		}
+	}
+	return fallback
 }
 
 func quarkSourceHashes(source drive.ReadOnlyFileSource) (map[string]any, bool, error) {
@@ -717,18 +760,19 @@ func apiError(resp respEnvelope) error {
 }
 
 // traceReadCloser reports a body read failure and the body's delivery time.
-// It deliberately makes no throughput judgement: "slow" is not a connection
-// failure, and the read layer's own idle and total bounds already stop a
-// stalled fetch.
+// It makes no throughput judgement itself: it reports a completed-but-slow
+// body through onSlowBody and leaves the penalty thresholds to the driver, so
+// the read layer's own idle and total bounds remain the only failure sources.
 type traceReadCloser struct {
 	io.ReadCloser
-	fid     string
-	offset  int64
-	size    int64
-	start   time.Time
-	read    int64
-	busy    time.Duration
-	onError func(error, int64, time.Duration)
+	fid        string
+	offset     int64
+	size       int64
+	start      time.Time
+	read       int64
+	busy       time.Duration
+	onError    func(error, int64, time.Duration)
+	onSlowBody func(int64, time.Duration)
 }
 
 // errDownloadShortBody marks a body that ended before the requested range was
@@ -756,6 +800,9 @@ func (r *traceReadCloser) Read(p []byte) (int, error) {
 func (r *traceReadCloser) Close() error {
 	err := r.ReadCloser.Close()
 	logging.L.DebugfEvery("quark.read_body", time.Second, "[QUARK] ReadBody fid=%q offset=%d size=%d read=%d err=%v dur=%s provider=%s", r.fid, r.offset, r.size, r.read, err, time.Since(r.start), r.busy)
+	if err == nil && r.size > 0 && r.read == r.size && r.onSlowBody != nil {
+		r.onSlowBody(r.read, r.busy)
+	}
 	return err
 }
 

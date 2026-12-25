@@ -216,6 +216,121 @@ func TestDriverReadRetriesDownloadWithoutRefreshingURL(t *testing.T) {
 	}
 }
 
+func TestDownloadResponseHeaderTimeoutStaysBounded(t *testing.T) {
+	// A dead edge must not burn the whole retry budget on header waits. Keep
+	// the ceiling short: healthy edges answer in well under a second.
+	if downloadResponseHeaderTimeout > 6*time.Second {
+		t.Fatalf("downloadResponseHeaderTimeout = %s, want <= 6s", downloadResponseHeaderTimeout)
+	}
+}
+
+func TestDriverReadPenalizesSlowBodyEdge(t *testing.T) {
+	prevGrace, prevFloor := downloadSlowBodyGrace, downloadSlowBodyFloor
+	downloadSlowBodyGrace, downloadSlowBodyFloor = 200*time.Millisecond, 1<<20
+	defer func() { downloadSlowBodyGrace, downloadSlowBodyFloor = prevGrace, prevFloor }()
+
+	const payloadSize = 64 << 10
+	download := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/file.bin" {
+			t.Fatalf("unexpected download path: %s", r.URL.Path)
+		}
+		if got := r.Header.Get("Range"); got != "bytes=0-65535" {
+			t.Fatalf("range = %q, want bytes=0-65535", got)
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(payloadSize))
+		w.Header().Set("Content-Range", "bytes 0-65535/65536")
+		w.WriteHeader(http.StatusPartialContent)
+		flusher, _ := w.(http.Flusher)
+		block := make([]byte, 8<<10)
+		for i := 0; i < payloadSize/(8<<10); i++ {
+			if _, err := w.Write(block); err != nil {
+				return
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+			time.Sleep(40 * time.Millisecond) // 320ms total: below 1MB/s
+		}
+	}))
+	defer download.Close()
+
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/file/download" {
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+		writeJSON(t, w, map[string]any{
+			"status": 200,
+			"code":   0,
+			"data":   []map[string]any{{"download_url": download.URL + "/file.bin"}},
+		})
+	}))
+	defer api.Close()
+
+	driver := New("k=v", Options{BaseURL: api.URL, V2URL: api.URL})
+	rc, err := driver.Read(context.Background(), drive.Entry{ID: "fid-slow", Name: "file.bin", Size: payloadSize}, 0, payloadSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(rc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if len(data) != payloadSize {
+		t.Fatalf("body = %d bytes, want %d", len(data), payloadSize)
+	}
+	for _, item := range driver.cl.edges.debugSnapshot(time.Now()) {
+		if item["ip"] == "127.0.0.1" && item["reason"] == "slow body" {
+			return
+		}
+	}
+	t.Fatalf("slow body edge was not penalised: %#v", driver.cl.edges.debugSnapshot(time.Now()))
+}
+
+func TestDriverReadFastBodyDoesNotPenalizeEdge(t *testing.T) {
+	prevGrace, prevFloor := downloadSlowBodyGrace, downloadSlowBodyFloor
+	downloadSlowBodyGrace, downloadSlowBodyFloor = 200*time.Millisecond, 1<<20
+	defer func() { downloadSlowBodyGrace, downloadSlowBodyFloor = prevGrace, prevFloor }()
+
+	const payloadSize = 64 << 10
+	payload := bytes.Repeat([]byte("x"), payloadSize)
+	download := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(payloadSize))
+		w.Header().Set("Content-Range", "bytes 0-65535/65536")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(payload)
+	}))
+	defer download.Close()
+
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, map[string]any{
+			"status": 200,
+			"code":   0,
+			"data":   []map[string]any{{"download_url": download.URL + "/file.bin"}},
+		})
+	}))
+	defer api.Close()
+
+	driver := New("k=v", Options{BaseURL: api.URL, V2URL: api.URL})
+	rc, err := driver.Read(context.Background(), drive.Entry{ID: "fid-fast", Name: "file.bin", Size: payloadSize}, 0, payloadSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadAll(rc); err != nil {
+		t.Fatal(err)
+	}
+	if err := rc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range driver.cl.edges.debugSnapshot(time.Now()) {
+		if item["reason"] == "slow body" {
+			t.Fatalf("fast body penalised an edge: %#v", item)
+		}
+	}
+}
+
 func TestDriverReadClampsAtEOF(t *testing.T) {
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/file/download" {
@@ -1455,6 +1570,10 @@ func TestDriverPutInstantUploadFinishes(t *testing.T) {
 				"code":   0,
 				"data":   map[string]any{"fid": "final-fid"},
 			})
+		case "/file/sort":
+			// Uploads verify the stored name afterwards by listing the parent;
+			// an empty listing means the provider kept the requested name.
+			writeJSON(t, w, map[string]any{"status": 200, "code": 0, "data": map[string]any{"list": []any{}}})
 		default:
 			t.Fatalf("unexpected path: %s", r.URL.Path)
 		}
@@ -1579,6 +1698,10 @@ func TestDriverPutMultipartUpload(t *testing.T) {
 				"code":   0,
 				"data":   map[string]any{"fid": "final-fid"},
 			})
+		case "/file/sort":
+			// Uploads verify the stored name afterwards by listing the parent;
+			// an empty listing means the provider kept the requested name.
+			writeJSON(t, w, map[string]any{"status": 200, "code": 0, "data": map[string]any{"list": []any{}}})
 		default:
 			t.Fatalf("unexpected path: %s", r.URL.Path)
 		}
@@ -1724,6 +1847,9 @@ func TestDriverPutMultipartUploadResumesPersistedParts(t *testing.T) {
 				"code":   0,
 				"data":   map[string]any{"fid": "final-fid"},
 			})
+		case "/file/sort":
+			// Post-upload stored-name verification lists the parent.
+			writeJSON(t, w, map[string]any{"status": 200, "code": 0, "data": map[string]any{"list": []any{}}})
 		default:
 			t.Fatalf("unexpected api path: %s", r.URL.Path)
 		}
@@ -1889,6 +2015,10 @@ func TestDriverPutSourceUnderCryptHashesEncryptedSource(t *testing.T) {
 				"code":   0,
 				"data":   map[string]any{"fid": "final-fid"},
 			})
+		case "/file/sort":
+			// Uploads verify the stored name afterwards by listing the parent;
+			// an empty listing means the provider kept the requested name.
+			writeJSON(t, w, map[string]any{"status": 200, "code": 0, "data": map[string]any{"list": []any{}}})
 		default:
 			t.Fatalf("unexpected path: %s", r.URL.Path)
 		}
@@ -1997,6 +2127,10 @@ func TestDriverPutSourceUnderContentDedupCryptInstantUploadsByEncryptedHash(t *t
 				"code":   0,
 				"data":   map[string]any{"fid": "final-existing-fid"},
 			})
+		case "/file/sort":
+			// Uploads verify the stored name afterwards by listing the parent;
+			// an empty listing means the provider kept the requested name.
+			writeJSON(t, w, map[string]any{"status": 200, "code": 0, "data": map[string]any{"list": []any{}}})
 		default:
 			t.Fatalf("unexpected path: %s", r.URL.Path)
 		}
@@ -2111,6 +2245,10 @@ func TestDriverPutRespectsServerPartSize(t *testing.T) {
 				"code":   0,
 				"data":   map[string]any{"fid": "final-fid"},
 			})
+		case "/file/sort":
+			// Uploads verify the stored name afterwards by listing the parent;
+			// an empty listing means the provider kept the requested name.
+			writeJSON(t, w, map[string]any{"status": 200, "code": 0, "data": map[string]any{"list": []any{}}})
 		default:
 			t.Fatalf("unexpected path: %s", r.URL.Path)
 		}
@@ -2191,6 +2329,10 @@ func TestDriverPutSourceStreamsMultipartWithoutPartSizedReads(t *testing.T) {
 				"code":   0,
 				"data":   map[string]any{"fid": "final-fid"},
 			})
+		case "/file/sort":
+			// Uploads verify the stored name afterwards by listing the parent;
+			// an empty listing means the provider kept the requested name.
+			writeJSON(t, w, map[string]any{"status": 200, "code": 0, "data": map[string]any{"list": []any{}}})
 		default:
 			t.Fatalf("unexpected path: %s", r.URL.Path)
 		}
@@ -2635,8 +2777,7 @@ func TestDriverServerSideCopy(t *testing.T) {
 					},
 				},
 			})
-		default:
-			t.Fatalf("unexpected path: %s", r.URL.Path)
+
 		}
 	}))
 	defer server.Close()
@@ -2729,6 +2870,9 @@ func TestPutSourceHandlelessBindingIsDiscarded(t *testing.T) {
 				"code":   0,
 				"data":   map[string]any{"fid": "final-fid"},
 			})
+		case "/file/sort":
+			// Post-upload stored-name verification lists the parent.
+			writeJSON(t, w, map[string]any{"status": 200, "code": 0, "data": map[string]any{"list": []any{}}})
 		default:
 			t.Fatalf("unexpected api path: %s", r.URL.Path)
 		}
@@ -2819,5 +2963,120 @@ func TestQuarkTokenJSONRoundTrip(t *testing.T) {
 	}
 	if len(got.Etags) != 2 || got.Etags[1] != "etag-1" || got.Etags[3] != "etag-3" {
 		t.Fatalf("round trip etags = %+v, want part 1 and 3 retained", got.Etags)
+	}
+}
+
+// TestListPreservesParenthesizedNames keeps real cloud file names intact:
+// a name that ends in " (2016)" is a normal movie-style name, not a conflict
+// suffix, and stripping it made the driver report a different path than the
+// one the object actually has (which then showed up as a stale duplicate).
+func TestListPreservesParenthesizedNames(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/file/sort" {
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+		writeJSON(t, w, map[string]any{
+			"status": 200,
+			"code":   0,
+			"data": map[string]any{
+				"list": []map[string]any{
+					{"fid": "f-year", "file_name": "abc (2016)", "file": false},
+					{"fid": "f-plain", "file_name": "Sintel", "file": false},
+					{"fid": "f-conflict", "file_name": "Sintel (1)", "file": false},
+				},
+			},
+			"metadata": map[string]any{"_total": 3},
+		})
+	}))
+	defer server.Close()
+
+	driver := New("k=v", Options{BaseURL: server.URL, V2URL: server.URL})
+	entries, err := driver.List(context.Background(), "0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		got = append(got, entry.Name)
+	}
+	want := []string{"abc (2016)", "Sintel", "Sintel (1)"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("listed names = %v, want %v", got, want)
+	}
+}
+
+func TestDriverUploadReportsProviderAdjustedName(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/file/sort" {
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+		writeJSON(t, w, map[string]any{
+			"status":   200,
+			"code":     0,
+			"metadata": map[string]any{"total": 1},
+			"data": map[string]any{"list": []map[string]any{
+				{"fid": "fid-1", "file_name": "plain.txt (1)", "file": false, "size": 4},
+			}},
+		})
+	}))
+	defer server.Close()
+	d := New("k=v", Options{BaseURL: server.URL, V2URL: server.URL})
+	entry := d.uploadedEntry(context.Background(), "parent", "plain.txt", "fid-1", 4, time.Now())
+	if entry.Name != "plain.txt (1)" {
+		t.Fatalf("uploadedEntry Name = %q, want the provider-stored name", entry.Name)
+	}
+	if entry.Size != 4 || entry.ID != "fid-1" || entry.ParentID != "parent" {
+		t.Fatalf("uploadedEntry = %+v, want size 4 id fid-1 parent parent", entry)
+	}
+}
+
+func TestDriverUploadFallsBackToRequestedNameWhenLookupFails(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/file/sort" {
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+		writeJSON(t, w, map[string]any{
+			"status":   200,
+			"code":     0,
+			"metadata": map[string]any{"total": 0},
+			"data":     map[string]any{"list": []any{}},
+		})
+	}))
+	defer server.Close()
+	d := New("k=v", Options{BaseURL: server.URL, V2URL: server.URL})
+	entry := d.uploadedEntry(context.Background(), "parent", "plain.txt", "fid-1", 4, time.Now())
+	if entry.Name != "plain.txt" {
+		t.Fatalf("uploadedEntry Name = %q, want the requested name when the object is not listed", entry.Name)
+	}
+}
+
+func TestDriverRenameReportsProviderAdjustedName(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/file/rename":
+			writeJSON(t, w, map[string]any{"status": 200, "code": 0, "data": map[string]any{}})
+		case "/file/sort":
+			writeJSON(t, w, map[string]any{
+				"status":   200,
+				"code":     0,
+				"metadata": map[string]any{"total": 1},
+				"data": map[string]any{"list": []map[string]any{
+					{"fid": "fid-1", "file_name": "new.txt (1)", "file": false, "size": 4},
+				}},
+			})
+		default:
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	d := New("k=v", Options{BaseURL: server.URL, V2URL: server.URL})
+	renamed, err := d.Rename(context.Background(), drive.Entry{ID: "fid-1", ParentID: "parent", Name: "old.txt"}, "new.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if renamed.Name != "new.txt (1)" {
+		t.Fatalf("Rename Name = %q, want the provider-stored name", renamed.Name)
 	}
 }

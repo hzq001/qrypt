@@ -36,6 +36,26 @@ const (
 	CodeTimeout ErrorCode = "timeout"
 	// CodeRateLimited means the caller exceeded an enforced request budget.
 	CodeRateLimited ErrorCode = "rate_limited"
+	// CodeOperationConflict means an operation id was retried with a different
+	// request fingerprint.
+	CodeOperationConflict ErrorCode = "operation_conflict"
+	// CodeOperationInProgress means the same operation id is still executing,
+	// so a second remote write must not start.
+	CodeOperationInProgress ErrorCode = "operation_in_progress"
+	// CodeOutcomeUnknown means the mutation may or may not have taken effect
+	// remotely; the caller must reconcile by operation id instead of retrying
+	// the write blindly.
+	CodeOutcomeUnknown ErrorCode = "outcome_unknown"
+	// CodeOperationNotFound means the queried operation id was never recorded.
+	CodeOperationNotFound ErrorCode = "operation_not_found"
+	// CodeUploadOffsetMismatch means an upload chunk offset did not match the
+	// bytes the Core already accepted; the error data carries the accepted count.
+	CodeUploadOffsetMismatch ErrorCode = "upload_offset_mismatch"
+	// CodeEndpointRetired marks a route replaced by a newer protocol surface.
+	CodeEndpointRetired ErrorCode = "endpoint_retired"
+	// CodeAsyncRequiresRecursive means async execution was requested for an
+	// operation shape that only supports long-operation handles when recursive.
+	CodeAsyncRequiresRecursive ErrorCode = "async_requires_recursive"
 )
 
 // ErrorBody is the payload of a failed response. Message is human-readable and

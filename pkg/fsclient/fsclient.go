@@ -7,11 +7,13 @@ package fsclient
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"time"
 
@@ -68,12 +70,24 @@ func (f *FS) ReadRaw(ctx context.Context, path string, offset, size int64) (io.R
 	return stream, nil
 }
 
+// ReadStream opens a bounded-memory sequential read of the whole file. The
+// Core serves the response incrementally, so callers that copy the stream to
+// a file or socket never hold the object in memory.
+func (f *FS) ReadStream(ctx context.Context, path string) (io.ReadCloser, error) {
+	stream, err := f.client.FSReadStream(ctx, path, 0, 0, false)
+	if err != nil {
+		return nil, mapFSError(err)
+	}
+	return stream, nil
+}
+
 // Capabilities declares the optional surfaces this client implements so the
 // CLI gates (`fs df`, `fs cat --raw`, `fs pending`) behave like they do on a
 // local VFS.
 func (f *FS) Capabilities() []vfs.Capability {
 	return []vfs.Capability{
 		vfs.CapabilityRawRead,
+		vfs.CapabilityStreamRead,
 		vfs.CapabilitySpace,
 		vfs.CapabilityMountSpace,
 		vfs.CapabilityUploadInspection,
@@ -179,16 +193,96 @@ func mapFSError(err error) error {
 	}
 }
 
+// Create, WriteAt and Flush remain as vfs.Writer compatibility adapters over
+// the upload session. New code should call Upload and UploadCommit directly:
+// these wrappers exist so write paths shared with in-process filesystems keep
+// compiling, and they never touch the retired create/write/flush routes.
 func (f *FS) Create(ctx context.Context, path string) error {
-	return f.client.FSCreate(mutationContext(ctx), path)
+	_, err := f.client.FSUploadChunk(mutationContext(ctx), path, 0, nil)
+	return mapFSError(err)
 }
 
 func (f *FS) WriteAt(ctx context.Context, path string, data []byte, off int64) (int, error) {
-	return f.client.FSWriteAt(mutationContext(ctx), path, off, data)
+	accepted, err := f.client.FSUploadChunk(mutationContext(ctx), path, off, data)
+	if err != nil {
+		return 0, mapFSError(err)
+	}
+	return int(accepted - off), nil
 }
 
+// Flush commits the session without waiting, mirroring the in-process Flush
+// contract. Callers that need durability use UploadCommit with wait.
 func (f *FS) Flush(ctx context.Context, path string) error {
-	return f.client.FSFlush(mutationContext(ctx), path)
+	return f.UploadCommit(ctx, path, false)
+}
+
+// uploadChunkBytes bounds each upload request body. The Core caps a single
+// write body at MaxWriteBytes, so 8 MiB keeps chunks well under the limit while
+// keeping round trips low for large files.
+const uploadChunkBytes = 8 << 20
+
+// Upload accepts a resumable stream as ordered chunk requests. Offset zero
+// creates or restarts the Core staging generation; later offsets must equal the
+// accepted size. Chunk operation IDs derive from a stable base ID plus the
+// chunk offset, so retrying a transport failure replays instead of writing
+// twice. Upload never publishes; call UploadCommit when the stream is done.
+func (f *FS) Upload(ctx context.Context, path string, offset int64, r io.Reader) (int64, error) {
+	if offset < 0 {
+		return offset, fmt.Errorf("fsclient: upload offset must be non-negative")
+	}
+	base := control.OperationIDFromContext(ctx)
+	if base == "" {
+		var raw [8]byte
+		if _, err := rand.Read(raw[:]); err != nil {
+			return offset, err
+		}
+		base = hex.EncodeToString(raw[:])
+	}
+	buf := make([]byte, uploadChunkBytes)
+	accepted := offset
+	for {
+		n, readErr := io.ReadFull(r, buf)
+		if n > 0 {
+			chunkCtx := control.WithOperationID(ctx, uploadChunkOperationID(base, accepted))
+			next, err := f.client.FSUploadChunk(chunkCtx, path, accepted, buf[:n])
+			if err != nil {
+				return accepted, mapFSError(err)
+			}
+			if next != accepted+int64(n) {
+				return accepted, fmt.Errorf("fsclient: chunk at offset %d accepted %d bytes, want %d", accepted, next-accepted, n)
+			}
+			accepted = next
+		}
+		if readErr == io.EOF || readErr == io.ErrUnexpectedEOF {
+			return accepted, nil
+		}
+		if readErr != nil {
+			return accepted, readErr
+		}
+	}
+}
+
+func uploadChunkOperationID(base string, offset int64) string {
+	sum := sha256.Sum256([]byte(base + ":" + strconv.FormatInt(offset, 10)))
+	return hex.EncodeToString(sum[:])
+}
+
+// SyncOperation asks the resident Core to run a sync as a long operation.
+func (f *FS) SyncOperation(ctx context.Context, req control.SyncOperationRequest) (control.OperationHandleView, error) {
+	return f.client.SyncOperation(mutationContext(ctx), req)
+}
+
+// SyncDryRun asks the resident Core for a sync plan without creating a handle.
+func (f *FS) SyncDryRun(ctx context.Context, req control.SyncOperationRequest) (json.RawMessage, error) {
+	return f.client.SyncDryRun(mutationContext(ctx), req)
+}
+
+// UploadCommit publishes a completed upload stream and optionally waits for the
+// staging generation to flush. It is idempotent: the Core records chunk
+// outcomes, so repeating commit only repeats a harmless flush.
+func (f *FS) UploadCommit(ctx context.Context, path string, wait bool) error {
+	_, err := f.client.FSUploadCommit(mutationContext(ctx), path, wait)
+	return mapFSError(err)
 }
 
 // SetModTime stamps a VFS file's mtime through the owner data plane. It makes
@@ -272,4 +366,45 @@ func (f *FS) DebugResolve(ctx context.Context, path string, includeRemoteName bo
 		out.RemoteName = info.RemoteName
 	}
 	return out, nil
+}
+
+// RemoveAsync starts a recursive remove as a long operation and returns its
+// durable handle. Callers keep the operation id stable through the context so a
+// retry replays the same handle instead of starting a second deletion.
+func (f *FS) RemoveAsync(ctx context.Context, path string) (control.OperationHandleView, error) {
+	view, err := f.client.FSRemoveAsync(ctx, path)
+	if err != nil {
+		return view, mapFSError(err)
+	}
+	return view, nil
+}
+
+// CopyAsync starts a recursive copy as a long operation.
+func (f *FS) CopyAsync(ctx context.Context, source, destination string, recursive, force bool) (control.OperationHandleView, error) {
+	view, err := f.client.FSCopyAsync(ctx, control.FSCopyRequest{
+		Source:      source,
+		Destination: destination,
+		Recursive:   recursive,
+		Force:       force,
+	})
+	if err != nil {
+		return view, mapFSError(err)
+	}
+	return view, nil
+}
+
+// OperationHandleGet fetches one long-operation handle.
+func (f *FS) OperationHandleGet(ctx context.Context, id string) (control.OperationHandleView, error) {
+	return f.client.OperationHandleGet(ctx, id)
+}
+
+// OperationHandleWait blocks until the handle is terminal or the timeout
+// expires. A timed-out wait never cancels the operation.
+func (f *FS) OperationHandleWait(ctx context.Context, id string, timeout time.Duration) (control.OperationHandleWaitResult, error) {
+	return f.client.OperationHandleWait(ctx, id, timeout)
+}
+
+// OperationHandleCancel asks the Core to stop a long operation.
+func (f *FS) OperationHandleCancel(ctx context.Context, id string) (control.OperationHandleView, error) {
+	return f.client.OperationHandleCancel(ctx, id)
 }

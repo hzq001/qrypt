@@ -189,10 +189,32 @@ or environment switch left. `fs list --remote-names` and `fs copy --dry-run`
 also run through the data plane (the resolve endpoint returns remote names and
 dry-run only needs reads).
 
-Journal maintenance (`fs journal replay/prune`) edits the upload journal files
-directly, while a resident Core keeps the journal in memory and rewrites it on
-flush. Those subcommands therefore probe the control endpoint and refuse to run
-while a Core owns the journal, asking the user to stop it first.
+Journal maintenance commands (`fs journal replay/prune`) were removed: a
+resident Core owns the upload journal in memory and rewrites it on flush, so
+the CLI only inspects it (`fs journal`). Durable write-operation records live in
+`<work_dir>/operations/<operation-id>.json`, written atomically (temp file,
+fsync, rename, directory fsync) by the Core before and after each remote write.
+Old binaries ignore that directory, so the records do not change the on-disk
+format they read. `core ops reconcile` is served by the Core, reuses the same
+postcondition classifier as startup recovery, and never performs a remote
+write: it either settles a verified record, proves the call never started
+(`intent` only), or leaves it `reconciliation_required`. `--forget` moves an
+unresolvable record to the `abandoned` terminal state with an operator reason;
+abandoned records stay visible and are excluded from automatic pruning.
+
+Long operations (`fs rm -r`, `fs cp -r`, VFS↔VFS `fs sync`) have a third
+persistent record: an operation handle under
+`<work_dir>/operations-handles/<operation-id>.json`. The endpoint validates the
+header id and fingerprint, writes the handle atomically, and only then submits
+one or more tasks through the task manager; the handle stores `task_ids` plus
+aggregated progress, and the task journal stays the execution truth. Completion
+or cancellation folds the task outcomes into the handle (`succeeded`,
+`partial_failed`, `failed`, `canceled`; `interrupted` when the task journal can
+no longer prove what happened). Handles are retained for 7 days or the newest
+10,000 terminal handles and are never auto-replayed; the three record kinds are
+deliberately separate because they answer different questions (transport
+idempotency for a single remote write, execution progress for a multi-task
+operation, and per-task history).
 
 ### HTTP Gateway
 
