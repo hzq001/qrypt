@@ -71,7 +71,7 @@ func (t *HealthTracker) RecordResult(op string, err error) {
 	switch {
 	case err == nil:
 		t.RecordSuccess(op)
-	case errors.Is(err, context.Canceled):
+	case errors.Is(err, context.Canceled), errors.Is(err, ReadSuperseded), errors.Is(err, ReadCallerCanceled):
 		// A cancellation is caller-driven (a seek, a closed handle, a
 		// shutdown), not evidence that the provider is unhealthy.
 		return
@@ -85,8 +85,11 @@ func HealthStatusFromMetrics(metrics []MetricEvent, window time.Duration, maxEve
 	for _, metric := range metrics {
 		op := healthMetricOp(metric)
 		ok := metric.OK && metric.Error == ""
-		if !ok && metricErrorCategory(metric) == ErrorCategoryCancelled {
-			continue
+		if !ok {
+			category := metricErrorCategory(metric)
+			if category == ErrorCategoryCancelled || category == ErrorCategoryNotFound {
+				continue
+			}
 		}
 		tracker.recordAt(metric.At, op, ok, metric.Error)
 	}

@@ -124,7 +124,7 @@ func NormalizeMetricEvents(driver string, raw []MetricEvent) []MetricEvent {
 			Throughput:      event.Throughput,
 			RetryCount:      event.RetryCount,
 			Error:           event.Error,
-			ErrorCategory:   ErrorCategoryMessage(event.Error),
+			ErrorCategory:   firstNonEmpty(event.ErrorCategory, ErrorCategoryMessage(event.Error)),
 			Retry:           event.Retry,
 			CacheHits:       event.CacheHits,
 			CacheMisses:     event.CacheMisses,

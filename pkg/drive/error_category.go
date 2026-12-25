@@ -50,7 +50,7 @@ func ErrorCategory(err error) string {
 		return ""
 	}
 	switch {
-	case errors.Is(err, context.Canceled):
+	case errors.Is(err, context.Canceled), errors.Is(err, ReadSuperseded), errors.Is(err, ReadCallerCanceled):
 		return ErrorCategoryCancelled
 	case errors.Is(err, context.DeadlineExceeded):
 		return ErrorCategoryTimeout
@@ -68,7 +68,7 @@ func ErrorCategory(err error) string {
 		return ErrorCategoryInvalidRequest
 	case isNetTimeout(err):
 		return ErrorCategoryTimeout
-	case errors.Is(err, fs.ErrNotExist), errors.Is(err, os.ErrNotExist):
+	case errors.Is(err, ErrNotFound), errors.Is(err, fs.ErrNotExist), errors.Is(err, os.ErrNotExist):
 		return ErrorCategoryNotFound
 	case errors.Is(err, fs.ErrExist), errors.Is(err, os.ErrExist):
 		return ErrorCategoryConflict
@@ -88,7 +88,7 @@ func ErrorCategoryMessage(message string) string {
 		return ""
 	}
 	switch {
-	case containsAny(msg, "context canceled", "cancelled", "canceled"):
+	case containsAny(msg, "context canceled", "cancelled", "canceled", "read: superseded", "caller_canceled"):
 		return ErrorCategoryCancelled
 	case containsAny(msg, "deadline exceeded", "timeout", "timed out", "i/o timeout"):
 		return ErrorCategoryTimeout

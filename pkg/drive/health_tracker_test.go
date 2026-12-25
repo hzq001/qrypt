@@ -74,6 +74,9 @@ func TestHealthTrackerIgnoresCanceledOperations(t *testing.T) {
 	tracker := NewHealthTracker(time.Minute, 100)
 	tracker.RecordResult(HealthOpRead, context.Canceled)
 	tracker.RecordResult(HealthOpRead, fmt.Errorf("read: %w", context.Canceled))
+	tracker.RecordResult(HealthOpRead, ReadSuperseded)
+	tracker.RecordResult(HealthOpRead, fmt.Errorf("download: %w", ReadSuperseded))
+	tracker.RecordResult(HealthOpRead, ReadCallerCanceled)
 	tracker.RecordResult(HealthOpRead, nil)
 
 	status := tracker.Status()
@@ -88,6 +91,8 @@ func TestHealthStatusFromMetricsIgnoresCancelled(t *testing.T) {
 	status := HealthStatusFromMetrics([]MetricEvent{
 		{At: time.Now(), Operation: "download", OK: false, Error: "context canceled", ErrorCategory: ErrorCategoryCancelled},
 		{At: time.Now(), Operation: "download", OK: false, Error: "Get \"https://dl.example/file\": context canceled"},
+		{At: time.Now(), Operation: "api_request", OK: false, Error: "read: superseded"},
+		{At: time.Now(), Operation: "api_request", OK: false, Error: "read: caller_canceled"},
 		{At: time.Now(), Operation: "download", OK: true},
 	}, time.Minute, 100)
 
@@ -96,6 +101,21 @@ func TestHealthStatusFromMetricsIgnoresCancelled(t *testing.T) {
 	}
 	if got := status.Ops["download"]; got.Success != 1 || got.Errors != 0 {
 		t.Fatalf("download status = %+v, want one success", got)
+	}
+}
+
+func TestHealthStatusFromMetricsIgnoresNotFound(t *testing.T) {
+	status := HealthStatusFromMetrics([]MetricEvent{
+		{At: time.Now(), Operation: "api_request", OK: false, Error: "baidu api errno -9", ErrorCategory: ErrorCategoryNotFound},
+		{At: time.Now(), Operation: "api_request", OK: false, Error: "path not found"},
+		{At: time.Now(), Operation: "api_request", OK: true},
+	}, time.Minute, 100)
+
+	if status.Level != HealthLevelOK || status.Errors != 0 {
+		t.Fatalf("status = %+v, want ok despite not-found metrics", status)
+	}
+	if got := status.Ops["api_request"]; got.Success != 1 || got.Errors != 0 {
+		t.Fatalf("api_request status = %+v, want one success", got)
 	}
 }
 

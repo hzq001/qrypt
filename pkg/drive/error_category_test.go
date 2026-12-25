@@ -26,12 +26,16 @@ func TestErrorCategory(t *testing.T) {
 	}{
 		{name: "nil", err: nil, want: ""},
 		{name: "cancelled", err: context.Canceled, want: ErrorCategoryCancelled},
+		{name: "read superseded", err: ReadSuperseded, want: ErrorCategoryCancelled},
+		{name: "wrapped read superseded", err: fmt.Errorf("download: %w", ReadSuperseded), want: ErrorCategoryCancelled},
+		{name: "read caller canceled", err: ReadCallerCanceled, want: ErrorCategoryCancelled},
 		{name: "deadline", err: context.DeadlineExceeded, want: ErrorCategoryTimeout},
 		{name: "net timeout", err: timeoutError{}, want: ErrorCategoryTimeout},
 		{name: "fetch timeout", err: &FetchTimeoutError{Kind: FetchTimeoutIdle, Limit: time.Second}, want: ErrorCategoryTimeout},
 		{name: "wrapped fetch timeout", err: fmt.Errorf("vfs: read: %w", &FetchTimeoutError{Kind: FetchTimeoutTotal, Limit: time.Minute}), want: ErrorCategoryTimeout},
 		{name: "space unsupported", err: ErrSpaceUnsupported, want: ErrorCategoryUnsupported},
 		{name: "not found", err: fmt.Errorf("wrapped: %w", fs.ErrNotExist), want: ErrorCategoryNotFound},
+		{name: "drive not found sentinel", err: fmt.Errorf("baidu_netdisk: %w", ErrNotFound), want: ErrorCategoryNotFound},
 		{name: "auth sentinel", err: fmt.Errorf("quark list: %w", ErrAuth), want: ErrorCategoryAuth},
 		{name: "rate limit sentinel", err: fmt.Errorf("upload: %w", ErrRateLimit), want: ErrorCategoryRateLimit},
 		{name: "invalid input sentinel", err: fmt.Errorf("%w: bad payload", ErrInvalidInput), want: ErrorCategoryInvalidRequest},
@@ -66,6 +70,8 @@ func TestErrorCategoryMessage(t *testing.T) {
 		want    string
 	}{
 		{message: "", want: ""},
+		{message: "read: superseded", want: ErrorCategoryCancelled},
+		{message: "read: caller_canceled", want: ErrorCategoryCancelled},
 		{message: "gateway timeout from remote 504", want: ErrorCategoryTimeout},
 		{message: "service unavailable 503", want: ErrorCategoryRemote5xx},
 		{message: "invalid parameter parent_id", want: ErrorCategoryInvalidRequest},
