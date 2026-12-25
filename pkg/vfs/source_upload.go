@@ -2,6 +2,8 @@ package vfs
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"github.com/yinzhenyu/qrypt/pkg/drive"
 	"github.com/yinzhenyu/qrypt/pkg/logging"
@@ -10,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 func (v *VFS) SupportsSourceUpload(string) bool {
@@ -143,7 +146,18 @@ func (v *VFS) removeSourceUploadNamedTemporary(ctx context.Context, parentID, up
 }
 
 func sourceUploadTemporaryPrefix(name string) string {
-	return name + ".qrypt-upload-"
+	full := name + ".qrypt-upload-"
+	if len(full) <= 180 {
+		return full
+	}
+	const suffix = ".qrypt-upload-"
+	sum := sha256.Sum256([]byte(name))
+	hash16 := hex.EncodeToString(sum[:8])
+	nameMax := 180 - len(suffix) - len(hash16) - 1
+	for nameMax > 0 && !utf8.RuneStart(name[nameMax]) {
+		nameMax--
+	}
+	return name[:nameMax] + "-" + hash16 + suffix
 }
 
 func sourceUploadTemporaryName(name string) string {

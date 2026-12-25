@@ -104,6 +104,9 @@ func (v *VFS) rotateFrozenGenerationWithStore(path string, old PendingUpload, st
 		_ = store.RemoveStaging(localPath)
 		return PendingUpload{}, err
 	}
+	if old.PermanentFail {
+		store.RemoveStagingIfUnreferenced(old.LocalPath)
+	}
 	v.setLocalModTime(path, now)
 	return pending, nil
 }
@@ -126,6 +129,7 @@ func (v *VFS) rotateFrozenGenerationWithStore(path string, old PendingUpload, st
 func appendsToFrozenGeneration(pending PendingUpload, off int64, n int) bool {
 	return pending.Frozen &&
 		pending.UploadStarted &&
+		!pending.PermanentFail &&
 		pending.ReplaceUpload == nil &&
 		n > 0 &&
 		off >= pending.Size

@@ -2,13 +2,13 @@ package upload
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/yinzhenyu/qrypt/pkg/drive"
 	"github.com/yinzhenyu/qrypt/pkg/logging"
-	"github.com/yinzhenyu/qrypt/pkg/vfs/vfstypes"
 )
 
 type uploadTarget struct {
@@ -59,17 +59,21 @@ func replaceUploadedFile(ctx context.Context, remote RemoteOps, uploaded drive.E
 }
 func TemporaryUploadName(name, fid string) string {
 	if fid == "" {
-		fid = stagingFID(name)
+		fid = StagingFID(name)
 	}
-	return ".qrypt-upload-" + fid + "-" + name
-}
-func stagingFID(path string) string {
-	path = strings.Trim(vfstypes.CleanVirtualPath(path), "/")
-	if path == "" {
-		return "root"
+	full := ".qrypt-upload-" + fid + "-" + name
+	if len(full) <= maxTemporaryUploadNameBytes {
+		return full
 	}
-	replacer := strings.NewReplacer("/", "_", "\\", "_", ":", "_")
-	return replacer.Replace(path)
+	const prefix = ".qrypt-upload-"
+	sum := sha256.Sum256([]byte(fid + "\x00" + name))
+	hash16 := hex.EncodeToString(sum[:8])
+	nameMax := maxTemporaryUploadNameBytes - len(prefix) - len(hash16) - 1
+	trimmed := truncateUTF8(name, nameMax)
+	if trimmed == "" {
+		return prefix + hash16
+	}
+	return prefix + hash16 + "-" + trimmed
 }
 func validateUploadedEntry(entry drive.Entry, name string, size int64) error {
 	if entry.ID == "" {

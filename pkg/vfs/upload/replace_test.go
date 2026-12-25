@@ -2,8 +2,10 @@ package upload
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/yinzhenyu/qrypt/pkg/drive"
 )
@@ -75,5 +77,39 @@ func TestReplaceUploadedFile(t *testing.T) {
 	}
 	if renamed.ID != "uploaded" || renamed.Name != "final.txt" {
 		t.Fatalf("renamed entry = %+v, want the entry the remote reported", renamed)
+	}
+}
+
+func TestTemporaryUploadNameBoundedAndCollisionFree(t *testing.T) {
+	short := TemporaryUploadName("file.txt", "fid")
+	if short != ".qrypt-upload-fid-file.txt" {
+		t.Fatalf("short TemporaryUploadName = %q, want unchanged legacy format", short)
+	}
+
+	longA := strings.Repeat("x", 214) + "A.c9r"
+	longB := strings.Repeat("x", 214) + "B.c9r"
+	fid := NewStagingFID("/mac/666/d/PG/" + longA)
+	t1 := TemporaryUploadName(longA, fid)
+	t2 := TemporaryUploadName(longB, fid)
+	if len(t1) > 200 || len(t2) > 200 {
+		t.Fatalf("TemporaryUploadName lengths = (%d, %d), want <= 200", len(t1), len(t2))
+	}
+	if !strings.HasPrefix(t1, ".qrypt-upload-") || !strings.HasPrefix(t2, ".qrypt-upload-") {
+		t.Fatalf("missing .qrypt-upload- prefix: %q %q", t1, t2)
+	}
+	if t1 == t2 {
+		t.Fatalf("distinct long names collided to %q", t1)
+	}
+	if t1 != TemporaryUploadName(longA, fid) {
+		t.Fatal("TemporaryUploadName is not deterministic")
+	}
+
+	cjk := strings.Repeat("课程音频", 30) + ".mp3"
+	tc := TemporaryUploadName(cjk, NewStagingFID("/dir/"+cjk))
+	if len(tc) > 200 {
+		t.Fatalf("CJK TemporaryUploadName len=%d, want <= 200", len(tc))
+	}
+	if !utf8.ValidString(tc) {
+		t.Fatalf("CJK TemporaryUploadName produced invalid UTF-8: %q", tc)
 	}
 }

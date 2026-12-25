@@ -1,23 +1,63 @@
 package upload
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"io"
 	"os"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/yinzhenyu/qrypt/pkg/vfs/vfstypes"
 )
 
+const (
+	// maxStagingFIDBaseBytes bounds the base staging identifier so appending
+	// the timestamp suffix and ".staging.upload-<ts>" stays well under NAME_MAX (255).
+	maxStagingFIDBaseBytes = 120
+	// maxTemporaryUploadNameBytes bounds temporary remote upload names below NAME_MAX.
+	maxTemporaryUploadNameBytes = 200
+)
+
 // StagingFID derives the stable staging-file ID for a virtual path.
 func StagingFID(path string) string {
-	path = strings.Trim(vfstypes.CleanVirtualPath(path), "/")
-	if path == "" {
+	clean := vfstypes.CleanVirtualPath(path)
+	trimmed := strings.Trim(clean, "/")
+	if trimmed == "" {
 		return "root"
 	}
 	replacer := strings.NewReplacer("/", "_", "\\", "_", ":", "_")
-	return replacer.Replace(path)
+	sanitized := replacer.Replace(trimmed)
+	if len(sanitized) <= maxStagingFIDBaseBytes {
+		return sanitized
+	}
+	return truncateWithHash(sanitized, clean, maxStagingFIDBaseBytes)
+}
+
+func truncateWithHash(display, hashInput string, maxBytes int) string {
+	sum := sha256.Sum256([]byte(hashInput))
+	hash16 := hex.EncodeToString(sum[:8])
+	prefixMax := maxBytes - 1 - len(hash16)
+	if prefixMax <= 0 {
+		return hash16
+	}
+	prefix := truncateUTF8(display, prefixMax)
+	if prefix == "" {
+		return hash16
+	}
+	return prefix + "-" + hash16
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	for maxBytes > 0 && !utf8.RuneStart(s[maxBytes]) {
+		maxBytes--
+	}
+	return s[:maxBytes]
 }
 
 // NewStagingFID returns a unique staging-file ID for a virtual path.

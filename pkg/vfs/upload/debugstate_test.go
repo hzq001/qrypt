@@ -1,8 +1,10 @@
 package upload
 
 import (
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/yinzhenyu/qrypt/pkg/vfs/vfstypes"
 )
@@ -95,6 +97,35 @@ func TestStagingFID(t *testing.T) {
 	}
 	if got := vfstypes.CleanVirtualPath("/x"); got != "/x" {
 		t.Fatalf("CleanVirtualPath = %q", got)
+	}
+}
+
+func TestStagingFIDBoundedAndCollisionFree(t *testing.T) {
+	baseDir := "/mac/666/d/PG/JN7PAIB3YI5N2BE7PHHS7IGYVLZRB7/"
+	p1 := baseDir + strings.Repeat("a", 214) + "1.c9r"
+	p2 := baseDir + strings.Repeat("a", 214) + "2.c9r"
+	f1 := StagingFID(p1)
+	f2 := StagingFID(p2)
+	if len(f1) > 120 || len(f2) > 120 {
+		t.Fatalf("StagingFID lengths = (%d, %d), want <= 120", len(f1), len(f2))
+	}
+	if f1 == f2 {
+		t.Fatalf("distinct long paths collided to %q", f1)
+	}
+	if f1 != StagingFID(p1) {
+		t.Fatalf("StagingFID is not deterministic")
+	}
+	if nf := NewStagingFID(p1); len(nf+".staging.upload-1234567890abcd") >= 255 {
+		t.Fatalf("full staging temp filename len=%d, want < 255", len(nf+".staging.upload-1234567890abcd"))
+	}
+
+	cjk := "/简知/" + strings.Repeat("中文文件名测试", 25) + ".mp3"
+	fc := StagingFID(cjk)
+	if len(fc) > 120 {
+		t.Fatalf("CJK StagingFID len=%d, want <= 120", len(fc))
+	}
+	if !utf8.ValidString(fc) {
+		t.Fatalf("CJK StagingFID produced invalid UTF-8: %q", fc)
 	}
 }
 
