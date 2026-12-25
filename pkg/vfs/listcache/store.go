@@ -262,11 +262,12 @@ func (s *Store) Get(path string, now time.Time) ([]drive.Entry, bool) {
 	return decodeEntries(f.Entries), true
 }
 
-// Put atomically persists a raw remote listing fetched under generation.
+// Put atomically persists a raw remote listing, including an empty one,
+// fetched under generation.
 // Callers must pass the generation observed before the fetch; the store
 // itself does not know the current generation, the owner does.
 func (s *Store) Put(path string, entries []drive.Entry, generation uint64, fetchedAt time.Time) {
-	if s == nil || len(entries) == 0 {
+	if s == nil {
 		return
 	}
 	path = vfstypes.CleanVirtualPath(path)

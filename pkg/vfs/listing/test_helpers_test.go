@@ -54,3 +54,5 @@ func (stubHost) CommitRemoteChildren(string, []drive.Entry, time.Time) []drive.E
 }
 
 func (stubHost) ProjectChildren(string, []drive.Entry) []drive.Entry { return nil }
+
+func (stubHost) EvictMissingDir(string) {}

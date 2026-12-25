@@ -2,6 +2,7 @@ package vfs_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -316,6 +317,9 @@ func TestVFSMountHealthTracksUserOperations(t *testing.T) {
 	if _, err := fs.Stat(ctx, "/missing.txt"); err == nil {
 		t.Fatal("stat of missing file should fail")
 	}
+	if _, err := fs.Stat(ctx, "/"); err != nil {
+		t.Fatal(err)
+	}
 	if rc, err := fs.Read(ctx, "/missing.txt", 0, 1); err == nil {
 		_ = rc.Close()
 		t.Fatal("read of missing file should fail")
@@ -335,11 +339,41 @@ func TestVFSMountHealthTracksUserOperations(t *testing.T) {
 	if got := health.Ops[drive.HealthOpWrite]; got.Success < 2 || got.Errors != 0 {
 		t.Fatalf("write health = %+v, want at least 2 successes and 0 errors", got)
 	}
-	if got := health.Ops[drive.HealthOpStat]; got.Errors != 1 || got.LastError == "" || got.LastErrorAt.IsZero() {
-		t.Fatalf("stat health = %+v, want one recorded error", got)
-	}
+	assertHealthOp(t, health, drive.HealthOpStat, 1, 0)
 	if got := health.Ops[drive.HealthOpRead]; got.Errors != 1 || got.LastError == "" || got.LastErrorAt.IsZero() {
 		t.Fatalf("read health = %+v, want one recorded error", got)
+	}
+}
+
+func TestVFSMountHealthIgnoresMissingStatAndTracksTimeout(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	fs, err := vfs.New(localfs.New(t.TempDir()), vfs.Options{StorageDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { stopVFS(t, fs) })
+
+	for range 6 {
+		if _, err := fs.Stat(ctx, "/Contents"); !errors.Is(err, drive.ErrNotFound) {
+			t.Fatalf("Stat = %v, want ErrNotFound", err)
+		}
+	}
+	health := singleMountHealth(t, fs)
+	if !health.OK || health.Errors != 0 {
+		t.Errorf("health after missing path probes = %+v, want healthy", health)
+	}
+
+	fs.RefreshPath("/")
+	expired, cancel := context.WithTimeout(ctx, 0)
+	defer cancel()
+	if _, err := fs.Stat(expired, "/Contents"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Stat with expired listing deadline = %v, want DeadlineExceeded", err)
+	}
+	health = singleMountHealth(t, fs)
+	stat := health.Ops[drive.HealthOpStat]
+	if health.Level != drive.HealthLevelDegraded || stat.Errors != 1 || stat.LastError != context.DeadlineExceeded.Error() {
+		t.Errorf("health after a timed-out listing = %+v, want one timeout", health)
 	}
 }
 

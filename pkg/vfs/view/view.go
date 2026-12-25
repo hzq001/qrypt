@@ -81,6 +81,11 @@ const (
 	// remote lookups, so a freshly created dir resolves locally before the
 	// remote drive has caught up.
 	LocalCreateLookupTTL = 2 * time.Minute
+	// LocalMutationRetentionTTL bounds how long a locally committed entry is
+	// kept in view.entries when a remote listing omits it, so transient
+	// backend lag does not drop new objects while deleted remote entries
+	// are evicted promptly.
+	LocalMutationRetentionTTL = LocalCreateLookupTTL
 	// RestoredDirTTL is how long a restored directory keeps marking its
 	// descendants as under-restored.
 	RestoredDirTTL = 60 * time.Second
@@ -100,23 +105,25 @@ const (
 // the view runtimes (Runtime, Visibility, Committer, Resolve), never directly
 // by pkg/vfs.
 type View struct {
-	mu           sync.RWMutex
-	entries      *vfstypes.ShardedEntryMap
-	lists        map[string]listCacheEntry
-	localDirs    map[string]time.Time
-	localModTime map[string]time.Time
-	overlay      *Overlay
+	mu             sync.RWMutex
+	entries        *vfstypes.ShardedEntryMap
+	lists          map[string]listCacheEntry
+	localDirs      map[string]time.Time
+	localMutations map[string]time.Time
+	localModTime   map[string]time.Time
+	overlay        *Overlay
 }
 
 // NewView builds the view around the tree root. overlay is the paired
 // visibility state created by NewOverlayDelayedDeleteState; the caller owns the pairing.
 func NewView(rootID string, now time.Time, overlay *Overlay) *View {
 	view := &View{
-		entries:      vfstypes.NewShardedEntryMap(),
-		lists:        map[string]listCacheEntry{},
-		localDirs:    map[string]time.Time{},
-		localModTime: map[string]time.Time{},
-		overlay:      overlay,
+		entries:        vfstypes.NewShardedEntryMap(),
+		lists:          map[string]listCacheEntry{},
+		localDirs:      map[string]time.Time{},
+		localMutations: map[string]time.Time{},
+		localModTime:   map[string]time.Time{},
+		overlay:        overlay,
 	}
 	view.entries.Set("/", drive.Entry{ID: rootID, Name: "/", IsDir: true, ModTime: now, CreatedAt: now, UpdatedAt: now})
 	return view

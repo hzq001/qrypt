@@ -433,7 +433,12 @@ func (v *VFS) StartDirectoryPrefetch(ctx context.Context) {
 }
 
 func (v *VFS) Stat(ctx context.Context, path string) (entry drive.Entry, err error) {
-	defer func() { v.recordHealthResult(drive.HealthOpStat, err) }()
+	defer func() {
+		// Filesystem scans routinely query paths that do not exist.
+		if !vfstypes.IsNotFound(err) {
+			v.recordHealthResult(drive.HealthOpStat, err)
+		}
+	}()
 	path = vfstypes.CleanVirtualPath(path)
 	if pending, err := v.pendingUpload(path); err == nil {
 		entry := drive.Entry{

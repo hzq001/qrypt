@@ -79,6 +79,87 @@ func (r Runtime) MarkLocalDirLocked(path string) {
 	r.view.localDirs[vfstypes.CleanVirtualPath(path)] = time.Now().Add(LocalCreateLookupTTL)
 }
 
+// MarkLocalMutationLocked records that path was just committed locally so a
+// lagging remote listing cannot evict it before LocalMutationRetentionTTL
+// expires or the remote listing observes it. Callers hold view.mu.
+func (r Runtime) MarkLocalMutationLocked(path string) {
+	clean := vfstypes.CleanVirtualPath(path)
+	if clean == "/" {
+		return
+	}
+	r.view.localMutations[clean] = time.Now().Add(LocalMutationRetentionTTL)
+}
+
+// ClearLocalMutationsUnderLocked drops local mutation markers for path and
+// every descendant. Callers hold view.mu.
+func (r Runtime) ClearLocalMutationsUnderLocked(path string) {
+	clean := vfstypes.CleanVirtualPath(path)
+	for knownPath := range r.view.localMutations {
+		if knownPath == clean || vfstypes.IsPathUnder(knownPath, clean) {
+			delete(r.view.localMutations, knownPath)
+		}
+	}
+}
+
+// RebaseLocalMutationsLocked relocates local mutation markers from oldPath to
+// newPath, subtree included. Callers hold view.mu.
+func (r Runtime) RebaseLocalMutationsLocked(oldPath, newPath string) {
+	oldPath = vfstypes.CleanVirtualPath(oldPath)
+	newPath = vfstypes.CleanVirtualPath(newPath)
+	for knownPath, expires := range r.view.localMutations {
+		nextPath := ""
+		if knownPath == oldPath {
+			nextPath = newPath
+		} else if vfstypes.IsPathUnder(knownPath, oldPath) {
+			nextPath = vfstypes.JoinVirtualPath(newPath, strings.TrimPrefix(knownPath, oldPath+"/"))
+		}
+		if nextPath == "" {
+			continue
+		}
+		delete(r.view.localMutations, knownPath)
+		r.view.localMutations[nextPath] = expires
+	}
+}
+
+// DropDirAndInvalidateParent removes a directory and its cached subtree from
+// the view and invalidates its parent list cache. Root and recently created
+// local directories are left untouched. It returns true when the eviction ran.
+func (r Runtime) DropDirAndInvalidateParent(path string) bool {
+	clean := vfstypes.CleanVirtualPath(path)
+	if clean == "/" {
+		return false
+	}
+	now := time.Now()
+	r.view.mu.Lock()
+	defer r.view.mu.Unlock()
+	if expires, ok := r.view.localDirs[clean]; ok {
+		if now.Before(expires) {
+			return false
+		}
+		delete(r.view.localDirs, clean)
+	}
+	r.evictSubtreeLocked(clean)
+	delete(r.view.lists, vfstypes.CleanVirtualPath(pathpkg.Dir(clean)))
+	return true
+}
+
+func (r Runtime) evictSubtreeLocked(path string) {
+	r.view.entries.Delete(path)
+	r.view.entries.DeleteUnder(path)
+	r.DropListCachesUnderLocked(path)
+	r.ClearLocalMutationsUnderLocked(path)
+	for knownPath := range r.view.localDirs {
+		if knownPath == path || vfstypes.IsPathUnder(knownPath, path) {
+			delete(r.view.localDirs, knownPath)
+		}
+	}
+	for knownPath := range r.view.localModTime {
+		if knownPath == path || vfstypes.IsPathUnder(knownPath, path) {
+			delete(r.view.localModTime, knownPath)
+		}
+	}
+}
+
 // IsRecentLocalDir reports whether path is a recently created local dir that
 // should resolve locally (expired markers are dropped).
 func (r Runtime) IsRecentLocalDir(path string) bool {
@@ -135,6 +216,7 @@ func (r Runtime) DropEntryPath(path string) {
 	r.view.mu.Lock()
 	defer r.view.mu.Unlock()
 	r.view.entries.Delete(path)
+	delete(r.view.localMutations, path)
 	delete(r.view.lists, vfstypes.CleanVirtualPath(pathpkg.Dir(path)))
 }
 
@@ -295,15 +377,55 @@ func (r Runtime) FreshList(parentPath string, now time.Time) ([]drive.Entry, boo
 }
 
 // CommitChildren folds a fresh remote listing into the view under the view
-// lock: local modtimes are applied, entries cached, and the list cache
-// refreshed. The returned slice is the caller's to project further.
+// lock: local modtimes are applied, entries cached, stale direct children
+// removed from the entry cache (unless shielded by an unexpired local mutation
+// marker), and the list cache refreshed. The returned slice is the caller's to
+// project further.
 func (r Runtime) CommitChildren(parentPath string, entries []drive.Entry, expires time.Time) []drive.Entry {
 	parentPath = vfstypes.CleanVirtualPath(parentPath)
+	now := time.Now()
+	present := make(map[string]struct{}, len(entries))
 	r.view.mu.Lock()
 	for i, child := range entries {
 		childPath := vfstypes.JoinVirtualPath(parentPath, child.Name)
+		present[childPath] = struct{}{}
 		entries[i] = r.ApplyLocalModTimeLocked(childPath, child)
 		r.view.entries.Set(childPath, child)
+		delete(r.view.localMutations, childPath)
+	}
+	// Collect stale children outside Delete/DeleteUnder so Range never re-enters
+	// the same ShardedEntryMap shard lock.
+	var stale []struct {
+		path  string
+		isDir bool
+	}
+	r.view.entries.Range(func(cachedPath string, cachedEntry drive.Entry) bool {
+		if cachedPath == "/" || pathpkg.Dir(cachedPath) != parentPath {
+			return true
+		}
+		if _, ok := present[cachedPath]; ok {
+			return true
+		}
+		if mutExpires, ok := r.view.localMutations[cachedPath]; ok {
+			if now.Before(mutExpires) {
+				return true
+			}
+			delete(r.view.localMutations, cachedPath)
+		}
+		stale = append(stale, struct {
+			path  string
+			isDir bool
+		}{path: cachedPath, isDir: cachedEntry.IsDir})
+		return true
+	})
+	for _, item := range stale {
+		if item.isDir {
+			r.evictSubtreeLocked(item.path)
+			continue
+		}
+		r.view.entries.Delete(item.path)
+		delete(r.view.localMutations, item.path)
+		delete(r.view.localModTime, item.path)
 	}
 	r.view.lists[parentPath] = listCacheEntry{entries: CloneEntries(entries), expires: expires}
 	r.view.mu.Unlock()

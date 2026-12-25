@@ -3,6 +3,7 @@ package listing
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	pathpkg "path"
 	"sort"
@@ -264,6 +265,9 @@ func loadRemoteChildrenWithRuntime(ctx context.Context, parentPath, parentID str
 		generation := l.view.ListGeneration()
 		entries, err = l.remote.ListChildren(ctx, parentID)
 		if err != nil {
+			if errors.Is(err, drive.ErrNotFound) && parentPath != "/" {
+				l.view.EvictMissingDir(parentPath)
+			}
 			return nil, err
 		}
 		if l.view.ListGeneration() == generation {

@@ -137,3 +137,86 @@ func TestPrepareLocalDirectoryCopyHidesCachedChildren(t *testing.T) {
 		t.Fatal("directory was not marked local")
 	}
 }
+
+func TestCommitChildrenEvictsRemotelyDeletedEntriesAndSubtree(t *testing.T) {
+	v, overlay, deleteState := newTestDomain(t)
+	rt := NewRuntime(v)
+	vis := NewVisibility(overlay, deleteState, v, nil)
+	now := time.Now()
+	rt.CommitChildren("/", []drive.Entry{
+		{ID: "/keep", Name: "keep", IsDir: true},
+		{ID: "/gone", Name: "gone", IsDir: true},
+		{ID: "/gone.txt", Name: "gone.txt"},
+	}, now.Add(time.Minute))
+	rt.CommitChildren("/gone", []drive.Entry{
+		{ID: "/gone/child.txt", Name: "child.txt"},
+	}, now.Add(time.Minute))
+	rt.SetLocalModTime("/gone/child.txt", now)
+	rt.SetLocalModTime("/gone.txt", now)
+
+	entries := rt.CommitChildren("/", []drive.Entry{
+		{ID: "/keep", Name: "keep", IsDir: true},
+	}, now.Add(2*time.Minute))
+	entries = vis.LocalChildren("/", entries)
+	if len(entries) != 1 || entries[0].Name != "keep" {
+		t.Fatalf("entries after remote eviction = %+v, want only keep", entries)
+	}
+	for _, missing := range []string{"/gone", "/gone/child.txt", "/gone.txt"} {
+		if _, ok := rt.CachedEntry(missing); ok {
+			t.Errorf("stale entry %q survived CommitChildren eviction", missing)
+		}
+	}
+	if rt.HasFreshList("/gone", now) {
+		t.Errorf("stale list cache for /gone survived eviction")
+	}
+	if got := rt.LocalModTimeFor("/gone/child.txt"); !got.IsZero() {
+		t.Errorf("stale local modtime for /gone/child.txt = %v, want zero", got)
+	}
+	if got := rt.LocalModTimeFor("/gone.txt"); !got.IsZero() {
+		t.Errorf("stale local modtime for /gone.txt = %v, want zero", got)
+	}
+}
+
+func TestCommitChildrenRetainsRecentLocalMutationsUntilObservedOrExpired(t *testing.T) {
+	v, overlay, deleteState := newTestDomain(t)
+	rt := NewRuntime(v)
+	vis := NewVisibility(overlay, deleteState, v, nil)
+	commit := NewCommitter(v, vis, func(drive.Entry) {}, func(drive.Entry, string) {}, nil)
+	now := time.Now()
+
+	commit.CommitMkdir("/newdir", drive.Entry{ID: "/newdir", Name: "newdir", IsDir: true})
+	commit.CommitUploadedEntry("/new.txt", drive.Entry{ID: "/new.txt", Name: "new.txt", Size: 3}, "")
+
+	// A stale remote listing that omits both locally authored entries must keep
+	// them while their local mutation retention markers are still fresh.
+	entries := rt.CommitChildren("/", []drive.Entry{
+		{ID: "/keep", Name: "keep", IsDir: true},
+	}, now.Add(time.Minute))
+	entries = vis.LocalChildren("/", entries)
+	seen := map[string]bool{}
+	for _, e := range entries {
+		seen[e.Name] = true
+	}
+	if !seen["keep"] || !seen["newdir"] || !seen["new.txt"] {
+		t.Fatalf("entries while mutation marker fresh = %+v, want keep, newdir, new.txt", entries)
+	}
+
+	// Once the remote listing observes /new.txt, its local mutation marker clears
+	// so a subsequent omission evicts it immediately.
+	rt.CommitChildren("/", []drive.Entry{
+		{ID: "/keep", Name: "keep", IsDir: true},
+		{ID: "/new.txt", Name: "new.txt", Size: 3},
+	}, now.Add(2*time.Minute))
+	// Expire /newdir's marker manually so it should also be evicted.
+	v.mu.Lock()
+	v.localMutations["/newdir"] = time.Now().Add(-time.Second)
+	v.mu.Unlock()
+
+	entries = rt.CommitChildren("/", []drive.Entry{
+		{ID: "/keep", Name: "keep", IsDir: true},
+	}, now.Add(3*time.Minute))
+	entries = vis.LocalChildren("/", entries)
+	if len(entries) != 1 || entries[0].Name != "keep" {
+		t.Fatalf("entries after observation/expiry = %+v, want only keep", entries)
+	}
+}

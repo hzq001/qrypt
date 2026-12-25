@@ -58,6 +58,11 @@ type View interface {
 	// filtering, and local-children merge. It does not update the overlay,
 	// does not touch the list cache, and does not mutate the input slice.
 	ProjectChildren(parentPath string, entries []drive.Entry) []drive.Entry
+	// EvictMissingDir removes a non-root directory and its cached subtree when
+	// the remote backend reports drive.ErrNotFound for its listing, and
+	// invalidates its parent listing cache. Recently created local directories
+	// must be left untouched.
+	EvictMissingDir(path string)
 }
 
 // HealthRecorder receives listing-domain health statistics. It is optional:

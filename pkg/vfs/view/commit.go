@@ -67,6 +67,7 @@ func (r Committer) CommitMkdir(path string, entry drive.Entry) {
 	r.view.mu.Lock()
 	r.view.entries.Set(path, entry)
 	rt.MarkLocalDirLocked(path)
+	rt.MarkLocalMutationLocked(path)
 	rt.InvalidateListLocked(pathpkg.Dir(path))
 	r.view.mu.Unlock()
 	r.bumpListGeneration(pathpkg.Dir(path))
@@ -97,6 +98,7 @@ func (r Committer) CommitUploadedEntry(path string, entry drive.Entry, stagingPa
 	rt := NewRuntime(r.view)
 	r.view.mu.Lock()
 	r.view.entries.Set(path, entry)
+	rt.MarkLocalMutationLocked(path)
 	r.vis.UnhideCopyChild(pathpkg.Dir(path), entry.Name)
 	rt.InvalidateListLocked(pathpkg.Dir(path))
 	r.view.mu.Unlock()
@@ -115,6 +117,7 @@ func (r Committer) DropUploadedEntry(path string, entry drive.Entry) {
 	rt := NewRuntime(r.view)
 	r.view.mu.Lock()
 	r.view.entries.Delete(path)
+	delete(r.view.localMutations, vfstypes.CleanVirtualPath(path))
 	rt.InvalidateListLocked(pathpkg.Dir(path))
 	r.view.mu.Unlock()
 	r.bumpListGeneration(pathpkg.Dir(path))
@@ -141,9 +144,13 @@ func (r Committer) CommitRemoteRename(oldPath, newPath string, entry drive.Entry
 		// address the backend. The next resolve or listing refills them.
 		r.view.entries.DeleteUnder(oldPath)
 		rt.DropListCachesUnderLocked(oldPath)
+		rt.ClearLocalMutationsUnderLocked(oldPath)
 	} else {
 		rt.RebaseCachedPathsLocked(oldPath, newPath)
+		rt.RebaseLocalMutationsLocked(oldPath, newPath)
 	}
+	delete(r.view.localMutations, vfstypes.CleanVirtualPath(oldPath))
+	rt.MarkLocalMutationLocked(newPath)
 	rt.MoveLocalModTimeLocked(oldPath, newPath)
 	rt.RebaseLocalDirsLocked(oldPath, newPath)
 	rt.InvalidateListLocked(oldParent)

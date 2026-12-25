@@ -180,6 +180,17 @@ timeout leaves an independently owned prefetch running. See
 [the metadata deadline decision](../adr/0007-bound-read-only-mount-metadata.md)
 for the constraints and regression coverage.
 
+For Baidu Netdisk, a metadata request can receive HTTP `200` before the response
+body stalls. Older builds measured only the time to response headers. Current
+API metrics include reading and decoding the body, so compare the duration and
+error category with the status code when diagnosing a stall.
+
+In `/v1/mounts/health`, a metadata lookup that returns `ENOENT` is excluded from
+the `stat` error count. A parent-list timeout during a lookup is still counted
+under `stat`. Complete empty directory listings are reusable for the configured
+`list_cache.ttl`, which defaults to 30 seconds. A failed directory query still
+returns its error to the caller.
+
 Repeated missing-file probes have a separate local cost. Previously, even a
 fresh parent listing went through effective-directory projection, whose local
 child merge copied the entire entry cache. The resolver now checks absence in

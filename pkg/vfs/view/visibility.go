@@ -41,13 +41,13 @@ func (r Visibility) MarkDeleted(path string, entry drive.Entry) {
 
 	r.view.mu.Lock()
 	r.view.entries.Delete(path)
+	rt := NewRuntime(r.view)
 	if entry.IsDir {
 		r.view.entries.DeleteUnder(path)
-		for cachedPath := range r.view.lists {
-			if cachedPath == path || vfstypes.IsPathUnder(cachedPath, path) {
-				delete(r.view.lists, cachedPath)
-			}
-		}
+		rt.DropListCachesUnderLocked(path)
+		rt.ClearLocalMutationsUnderLocked(path)
+	} else {
+		delete(r.view.localMutations, vfstypes.CleanVirtualPath(path))
 	}
 	r.view.mu.Unlock()
 }
@@ -77,6 +77,7 @@ func (r Visibility) RestoreDeletedPath(path string) (drive.Entry, bool) {
 
 	r.view.mu.Lock()
 	r.view.entries.Set(path, entry)
+	NewRuntime(r.view).MarkLocalMutationLocked(path)
 	delete(r.view.lists, vfstypes.CleanVirtualPath(pathpkg.Dir(path)))
 	r.view.mu.Unlock()
 	return entry, true
@@ -104,6 +105,7 @@ func (r Visibility) RestoreDeletedAncestor(path string) {
 
 	r.view.mu.Lock()
 	r.view.entries.Set(restorePath, entry)
+	NewRuntime(r.view).MarkLocalMutationLocked(restorePath)
 	delete(r.view.lists, vfstypes.CleanVirtualPath(pathpkg.Dir(restorePath)))
 	r.view.mu.Unlock()
 }

@@ -47,14 +47,21 @@ func (h vfsListingRemote) ListChildren(ctx context.Context, parentID string) ([]
 // merge, list-cache commit) delegate to the view package; only the pending
 // upload projection is VFS-specific.
 type vfsListingView struct {
-	vis   view.Visibility
-	rt    view.Runtime
-	store *upload.Domain
-	gen   *atomic.Uint64
+	vis       view.Visibility
+	rt        view.Runtime
+	store     *upload.Domain
+	listCache *listcache.Store
+	gen       *atomic.Uint64
 }
 
 func newVFSListingView(v *VFS) vfsListingView {
-	return vfsListingView{vis: newVFSVisibilityRuntime(v), rt: view.NewRuntime(v.view), store: v.uploads, gen: &v.listGen}
+	return vfsListingView{
+		vis:       newVFSVisibilityRuntime(v),
+		rt:        view.NewRuntime(v.view),
+		store:     v.uploads,
+		listCache: v.listCache,
+		gen:       &v.listGen,
+	}
 }
 
 // ListGeneration reports the owner's listing generation.
@@ -196,6 +203,20 @@ func pendingModTime(p PendingUpload) time.Time {
 
 func (h vfsListingView) ProjectChildren(parentPath string, entries []drive.Entry) []drive.Entry {
 	return h.projectChildren(parentPath, entries)
+}
+
+func (h vfsListingView) EvictMissingDir(path string) {
+	clean := vfstypes.CleanVirtualPath(path)
+	if !h.rt.DropDirAndInvalidateParent(clean) {
+		return
+	}
+	if h.listCache != nil {
+		h.listCache.Delete(clean)
+		h.listCache.Delete(vfstypes.CleanVirtualPath(pathpkg.Dir(clean)))
+	}
+	if h.gen != nil {
+		h.gen.Add(1)
+	}
 }
 
 // List serves a directory listing (pending-inclusive).

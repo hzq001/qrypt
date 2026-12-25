@@ -2,12 +2,14 @@ package vfs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/yinzhenyu/qrypt/pkg/drive"
@@ -45,6 +47,118 @@ func newListCacheTestVFS(t *testing.T, root, cacheDir, identity string, lists *a
 		t.Fatal(err)
 	}
 	return fs
+}
+
+func TestVFSListCacheReusesEmptyListingUntilExpiry(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		root := t.TempDir()
+		cacheDir := filepath.Join(t.TempDir(), "m")
+		var lists atomic.Int64
+		fs := newListCacheTestVFS(t, root, cacheDir, "identity-1", &lists)
+		ctx := context.Background()
+		t.Cleanup(func() {
+			if err := fs.Close(ctx); err != nil {
+				t.Error(err)
+			}
+		})
+
+		if entries, err := fs.List(ctx, "/"); err != nil || len(entries) != 0 {
+			t.Fatalf("initial List = %v, %v, want an empty listing", entries, err)
+		}
+		for range 4 {
+			time.Sleep(11 * time.Second)
+			if _, err := fs.Stat(ctx, "/Contents"); !errors.Is(err, drive.ErrNotFound) {
+				t.Fatalf("Stat in empty directory = %v, want ErrNotFound", err)
+			}
+		}
+		if got := lists.Load(); got != 1 {
+			t.Errorf("backend listings before expiry = %d, want 1", got)
+		}
+
+		if err := os.WriteFile(filepath.Join(root, "Contents"), []byte("new"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(16 * time.Second)
+		entry, err := fs.Stat(ctx, "/Contents")
+		if err != nil || entry.Name != "Contents" || entry.Size != 3 {
+			t.Fatalf("Stat after expiry = %+v, %v, want new file", entry, err)
+		}
+		if got := lists.Load(); got != 2 {
+			t.Errorf("backend listings after expiry = %d, want 2", got)
+		}
+	})
+}
+
+func TestVFSListEvictsRemotelyDeletedDirAndStopsGhostStat(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	keepDir := filepath.Join(root, "keep")
+	goneDir := filepath.Join(root, "gone")
+	if err := os.MkdirAll(keepDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(goneDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cacheDir := filepath.Join(t.TempDir(), "m")
+	fs := newListCacheTestVFS(t, root, cacheDir, "identity-ghost", nil)
+	ctx := context.Background()
+	t.Cleanup(func() {
+		if err := fs.Close(ctx); err != nil {
+			t.Error(err)
+		}
+	})
+
+	if entries, err := fs.List(ctx, "/"); err != nil || len(entries) != 2 {
+		t.Fatalf("initial List(/) = %+v, %v, want 2 dirs", entries, err)
+	}
+	if _, err := fs.List(ctx, "/gone"); err != nil {
+		t.Fatalf("initial List(/gone) = %v", err)
+	}
+
+	// Remove /gone directly on the backend, bypassing VFS.
+	if err := os.RemoveAll(goneDir); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 1: Refreshing "/" must evict /gone so LocalChildren cannot re-inject it.
+	fs.RefreshPath("/")
+	entries, err := fs.List(ctx, "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name != "keep" {
+		t.Fatalf("List(/) after remote delete = %+v, want only keep", entries)
+	}
+	if _, err := fs.Stat(ctx, "/gone"); !errors.Is(err, drive.ErrNotFound) {
+		t.Fatalf("Stat(/gone) after parent refresh = %v, want ErrNotFound", err)
+	}
+
+	// Case 2: Listing a cached directory that vanished remotely must evict it
+	// and invalidate its parent cache even before parent TTL expires.
+	gone2 := filepath.Join(root, "gone2")
+	if err := os.MkdirAll(gone2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fs.RefreshPath("/")
+	if _, err := fs.Stat(ctx, "/gone2"); err != nil {
+		t.Fatalf("Stat(/gone2) = %v", err)
+	}
+	if err := os.RemoveAll(gone2); err != nil {
+		t.Fatal(err)
+	}
+	fs.RefreshPath("/gone2")
+	if _, err := fs.List(ctx, "/gone2"); !errors.Is(err, drive.ErrNotFound) {
+		t.Fatalf("List(/gone2) after remote delete = %v, want ErrNotFound", err)
+	}
+	entries, err = fs.List(ctx, "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name != "keep" {
+		t.Fatalf("List(/) after missing dir eviction = %+v, want only keep", entries)
+	}
 }
 
 func TestVFSListCacheServesSecondListingAndSurvivesRestart(t *testing.T) {
