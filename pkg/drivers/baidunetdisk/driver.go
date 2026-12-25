@@ -231,7 +231,9 @@ func (d *Driver) Init(ctx context.Context) error {
 			return err
 		}
 	}
-	d.loadAccount(ctx)
+	if d.account == "" {
+		d.loadAccount(ctx)
+	}
 	if d.rootPath != "/" {
 		if _, err := d.statRoot(ctx); err != nil {
 			d.setLastError(err)
@@ -328,7 +330,10 @@ func (d *Driver) ResolvePath(ctx context.Context, p string) (string, error) {
 }
 
 func (d *Driver) setLastError(err error) {
-	if errors.Is(err, context.Canceled) {
+	if errors.Is(err, context.Canceled) ||
+		errors.Is(err, drive.ReadSuperseded) ||
+		errors.Is(err, drive.ReadCallerCanceled) ||
+		errors.Is(err, drive.ErrNotFound) {
 		return
 	}
 	d.lastErrorMu.Lock()
@@ -345,6 +350,19 @@ type apiError struct {
 	message string
 }
 
+func (e apiError) Unwrap() error {
+	switch e.errno {
+	case -9, 31066:
+		return drive.ErrNotFound
+	case -8, 31061:
+		return drive.ErrConflict
+	case -7, 2:
+		return drive.ErrInvalidInput
+	default:
+		return nil
+	}
+}
+
 func (d *Driver) recordHTTP(ctx context.Context, operation string, req *http.Request, resp *http.Response, start time.Time, request map[string]any, err error) {
 	event := drive.MetricEvent{
 		Operation: operation,
@@ -357,7 +375,22 @@ func (d *Driver) recordHTTP(ctx context.Context, operation string, req *http.Req
 		event.Status = resp.StatusCode
 	}
 	if err != nil {
-		event.Error = err.Error()
+		switch {
+		case errors.Is(err, context.Canceled),
+			errors.Is(err, drive.ReadSuperseded),
+			errors.Is(err, drive.ReadCallerCanceled),
+			errors.Is(context.Cause(ctx), drive.ReadSuperseded):
+			event.ErrorCategory = drive.ErrorCategoryCancelled
+		case errors.Is(err, drive.ErrNotFound):
+			event.ErrorCategory = drive.ErrorCategoryNotFound
+		}
+		// Request metadata is recorded separately. Keep the transport cause
+		// without copying the request URL into the error field.
+		var transportErr *url.Error
+		if errors.As(err, &transportErr) {
+			err = transportErr.Err
+		}
+		event.Error = drive.Snippet([]byte(err.Error()))
 	}
 	d.metrics.Record(ctx, event)
 }
@@ -594,15 +627,17 @@ func decodeCredentialPayload(data []byte) (credentialPayload, error) {
 }
 
 // loadAccount records a human-readable account name for diagnostics. It is
-// best-effort: a provider or online-api hiccup must not fail the mount.
+// best-effort: a provider or online-api hiccup must not fail or stall the mount.
 func (d *Driver) loadAccount(ctx context.Context) {
+	accountCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
 	var resp struct {
 		Errno       int    `json:"errno"`
 		BaiduName   string `json:"baidu_name"`
 		NetdiskName string `json:"netdisk_name"`
 		UK          int64  `json:"uk"`
 	}
-	if err := d.request(ctx, http.MethodGet, d.apiBaseURL+"/xpan/nas", map[string]string{"method": "uinfo"}, nil, &resp); err != nil {
+	if err := d.doAccountRequest(accountCtx, &resp); err != nil {
 		logging.L.Warnf("[baidu_netdisk] fetch account: %v", err)
 		return
 	}
@@ -620,6 +655,24 @@ func (d *Driver) loadAccount(ctx context.Context) {
 		d.account = account
 		d.tokenMu.Unlock()
 	}
+}
+
+func (d *Driver) doAccountRequest(ctx context.Context, out any) error {
+	for attempt := range 2 {
+		if err := d.ensureToken(ctx); err != nil {
+			return err
+		}
+		usedToken := d.currentAccessToken()
+		err := d.doRequest(ctx, http.MethodGet, d.apiBaseURL+"/xpan/nas", map[string]string{"method": "uinfo"}, nil, out)
+		if attempt == 0 && tokenExpired(err) {
+			if refreshErr := d.refreshForced(ctx, usedToken); refreshErr != nil {
+				return refreshErr
+			}
+			continue
+		}
+		return err
+	}
+	return nil
 }
 
 func (d *Driver) loadTokenState() {

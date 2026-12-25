@@ -292,6 +292,9 @@ func (d *Driver) request(ctx context.Context, method, rawURL string, params, for
 			continue
 		}
 		if err != nil {
+			if !shouldRetryAPIError(ctx, err) {
+				return err
+			}
 			lastErr = err
 			if attempt < 2 {
 				if waitErr := util.Wait(ctx, attempt); waitErr != nil {
@@ -305,7 +308,27 @@ func (d *Driver) request(ctx context.Context, method, rawURL string, params, for
 	return lastErr
 }
 
-func (d *Driver) doRequest(ctx context.Context, method, rawURL string, params, form map[string]string, out any) error {
+func shouldRetryAPIError(ctx context.Context, err error) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	switch {
+	case errors.Is(err, context.Canceled),
+		errors.Is(err, context.DeadlineExceeded),
+		errors.Is(err, drive.ReadSuperseded),
+		errors.Is(err, drive.ReadCallerCanceled),
+		errors.Is(err, drive.ErrNotFound),
+		errors.Is(err, drive.ErrConflict),
+		errors.Is(err, drive.ErrInvalidInput),
+		errors.Is(err, drive.ErrPermission),
+		drive.IsNonRetryable(err):
+		return false
+	default:
+		return true
+	}
+}
+
+func (d *Driver) doRequest(ctx context.Context, method, rawURL string, params, form map[string]string, out any) (requestErr error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return err
@@ -334,7 +357,9 @@ func (d *Driver) doRequest(ctx context.Context, method, rawURL string, params, f
 	start := time.Now()
 	resp, err := d.httpClient.Do(req)
 	request := driverutil.MergeRequest(driverutil.RequestFields(params), driverutil.RequestFields(form))
-	d.recordHTTP(ctx, u.Path, req, resp, start, request, err)
+	defer func() {
+		d.recordHTTP(ctx, u.Path, req, resp, start, request, requestErr)
+	}()
 	if err != nil {
 		return err
 	}

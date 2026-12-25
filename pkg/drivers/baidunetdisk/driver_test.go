@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/yinzhenyu/qrypt/pkg/drive"
@@ -648,6 +650,85 @@ func TestBaiduDebugSnapshot(t *testing.T) {
 	}
 }
 
+type apiRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f apiRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestListMetricsIncludeResponseBodyTimeout(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const timeout = time.Second
+		d := New(Options{AccessToken: "test-access"})
+		d.tokenExpires = time.Now().Add(time.Hour)
+		d.httpClient = &http.Client{Transport: apiRoundTripper(func(req *http.Request) (*http.Response, error) {
+			body, writer := io.Pipe()
+			go func() {
+				<-req.Context().Done()
+				_ = writer.CloseWithError(req.Context().Err())
+			}()
+			return &http.Response{StatusCode: http.StatusOK, Body: body}, nil
+		})}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		if _, err := d.List(ctx, "/"); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("List = %v, want DeadlineExceeded", err)
+		}
+		metrics, err := d.Metrics(context.Background(), time.Time{})
+		if err != nil || len(metrics) != 1 {
+			t.Fatalf("Metrics = %+v, %v, want one HTTP attempt", metrics, err)
+		}
+		m := metrics[0]
+		if m.Status != http.StatusOK || m.OK || m.ErrorCategory != drive.ErrorCategoryTimeout || m.DurationMS != timeout.Milliseconds() {
+			t.Fatalf("metric = %+v, want HTTP 200 with a one-second response body timeout", m)
+		}
+	})
+}
+
+func TestAPIRequestMetricsReportProviderErrorWithoutToken(t *testing.T) {
+	t.Parallel()
+	d := New(Options{AccessToken: "test-access"})
+	d.httpClient = &http.Client{Transport: apiRoundTripper(func(_ *http.Request) (*http.Response, error) {
+		body := strings.NewReader(`{"errno":-8,"errmsg":"bad request access_token=test-access"}`)
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(body)}, nil
+	})}
+	var response listResp
+	if err := d.doRequest(t.Context(), http.MethodGet, d.apiBaseURL+"/xpan/file", nil, nil, &response); err == nil {
+		t.Fatal("doRequest succeeded with a provider error")
+	}
+	metrics, err := d.Metrics(t.Context(), time.Time{})
+	if err != nil || len(metrics) != 1 {
+		t.Fatalf("Metrics = %+v, %v, want one HTTP attempt", metrics, err)
+	}
+	m := metrics[0]
+	if m.Status != http.StatusOK || m.OK || !strings.Contains(m.Error, "baidu api errno -8") || strings.Contains(m.Error, "test-access") {
+		t.Fatalf("metric = %+v, want provider error with masked access token", m)
+	}
+}
+
+func TestAPIRequestMetricsPreserveTimeoutForLongDirectoryPath(t *testing.T) {
+	t.Parallel()
+	d := New(Options{AccessToken: "test-access"})
+	d.httpClient = &http.Client{Transport: apiRoundTripper(func(*http.Request) (*http.Response, error) {
+		return nil, context.DeadlineExceeded
+	})}
+	ctx := t.Context()
+	params := map[string]string{"dir": strings.Repeat("/folder", 50), "method": "list"}
+	var response listResp
+	if err := d.doRequest(ctx, http.MethodGet, d.apiBaseURL+"/xpan/file", params, nil, &response); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("doRequest = %v, want DeadlineExceeded", err)
+	}
+	metrics, err := d.Metrics(ctx, time.Time{})
+	if err != nil || len(metrics) != 1 {
+		t.Fatalf("Metrics = %+v, %v, want one HTTP attempt", metrics, err)
+	}
+	m := metrics[0]
+	if m.Status != 0 || m.OK || m.ErrorCategory != drive.ErrorCategoryTimeout || strings.Contains(m.Error, "test-access") {
+		t.Fatalf("metric = %+v, want a transport timeout with masked access token", m)
+	}
+}
+
 func TestLoadTokenStateStateWinsAfterRotation(t *testing.T) {
 	store := drive.NewFileStateStore(filepath.Join(t.TempDir(), "driver"))
 	if err := store.SaveJSON("baidu_netdisk_token.json", tokenState{
@@ -1058,4 +1139,103 @@ func TestDownloadClientUsesNoTotalTimeoutAndDisablesKeepAlives(t *testing.T) {
 	if !ok || apiTr.ResponseHeaderTimeout != 30*time.Second {
 		t.Fatalf("httpClient.Transport = %T, want *http.Transport with 30s ResponseHeaderTimeout", d.httpClient.Transport)
 	}
+}
+
+func TestListErrnoMinus9ReturnsNotFoundWithoutRetry(t *testing.T) {
+	t.Parallel()
+	var calls atomic.Int32
+	d := New(Options{AccessToken: "test-access"})
+	d.tokenExpires = time.Now().Add(time.Hour)
+	d.httpClient = &http.Client{Transport: apiRoundTripper(func(req *http.Request) (*http.Response, error) {
+		calls.Add(1)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(`{"errno":-9}`)),
+		}, nil
+	})}
+
+	_, err := d.List(context.Background(), "/deleted-dir")
+	if !errors.Is(err, drive.ErrNotFound) {
+		t.Fatalf("List err = %v, want drive.ErrNotFound", err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("API calls = %d, want 1 (no retry on errno -9)", got)
+	}
+	snap, err := d.DebugSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Health != "ok" {
+		t.Fatalf("DebugSnapshot.Health = %q, want ok (extra=%+v)", snap.Health, snap.Extra)
+	}
+	metrics, err := d.Metrics(context.Background(), time.Time{})
+	if err != nil || len(metrics) != 1 {
+		t.Fatalf("Metrics = %+v, %v, want 1 event", metrics, err)
+	}
+	if metrics[0].ErrorCategory != drive.ErrorCategoryNotFound {
+		t.Fatalf("ErrorCategory = %q, want %q", metrics[0].ErrorCategory, drive.ErrorCategoryNotFound)
+	}
+}
+
+func TestInitSkipsAccountFetchWhenCachedAndBoundsSlowAccountFetch(t *testing.T) {
+	t.Parallel()
+	t.Run("skips when cached", func(t *testing.T) {
+		var uinfoCalls atomic.Int32
+		store := drive.NewFileStateStore(filepath.Join(t.TempDir(), "driver"))
+		if err := store.SaveJSON("baidu_netdisk_token.json", tokenState{
+			AccessToken:  "stored-access",
+			RefreshToken: "stored-refresh",
+			ExpiresAt:    time.Now().Add(time.Hour),
+			Account:      "cached-user",
+			UpdatedAt:    time.Now(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		d := New(Options{
+			RefreshToken: "stored-refresh",
+			ClientID:     "client",
+			ClientSecret: "secret",
+			UseOnlineAPI: false,
+		})
+		d.InstallStateStore(store)
+		d.httpClient = &http.Client{Transport: apiRoundTripper(func(req *http.Request) (*http.Response, error) {
+			uinfoCalls.Add(1)
+			return nil, errors.New("unexpected network call")
+		})}
+		if err := d.Init(context.Background()); err != nil {
+			t.Fatalf("Init() = %v", err)
+		}
+		if got := uinfoCalls.Load(); got != 0 {
+			t.Fatalf("uinfo calls = %d, want 0 when account cached", got)
+		}
+	})
+
+	t.Run("bounds slow fetch without retries", func(t *testing.T) {
+		var uinfoCalls atomic.Int32
+		d := New(Options{
+			RefreshToken: "refresh",
+			AccessToken:  "access",
+			ClientID:     "client",
+			ClientSecret: "secret",
+			UseOnlineAPI: false,
+		})
+		d.tokenExpires = time.Now().Add(time.Hour)
+		d.httpClient = &http.Client{Transport: apiRoundTripper(func(req *http.Request) (*http.Response, error) {
+			uinfoCalls.Add(1)
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		})}
+		start := time.Now()
+		if err := d.Init(context.Background()); err != nil {
+			t.Fatalf("Init() = %v, want nil (best-effort account fetch)", err)
+		}
+		elapsed := time.Since(start)
+		if got := uinfoCalls.Load(); got != 1 {
+			t.Fatalf("uinfo calls = %d, want 1 (no retry loop)", got)
+		}
+		if elapsed > 4*time.Second {
+			t.Fatalf("Init blocked for %s, want bounded ~2s timeout", elapsed)
+		}
+	})
 }
